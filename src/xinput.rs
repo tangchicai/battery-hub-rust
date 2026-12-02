@@ -110,7 +110,9 @@ pub fn scan() -> Vec<Device> {
         return Vec::new();
     };
 
-    let mut devices = Vec::new();
+    // 先收集每个槽位：Some(level) 为 XInput 直接读数；None 表示已连接但
+    // XInput 读不到电量，需要回退。有线（battery_type == 1）不显示。
+    let mut slots: Vec<(u32, Option<u8>)> = Vec::new();
     for slot in 0..4u32 {
         let mut state = XInputState::default();
         let state_connected = api
@@ -120,41 +122,39 @@ pub fn scan() -> Vec<Device> {
         let mut info = BatteryInformation::default();
         let result = unsafe { (api.get_battery)(slot, 0, &mut info) };
         if result == 0 && (info.battery_type == 2 || info.battery_type == 3) {
-            devices.push(Device {
-                id: format!("xinput:{slot}"),
-                name: format!("Xbox 控制器 {}", slot + 1),
-                capacity: level_percent(info.battery_level),
-                connected: true,
-                has_reading: true,
-                source: Source::Xbox,
-            });
+            slots.push((slot, Some(level_percent(info.battery_level))));
             continue;
         }
         if !state_connected || info.battery_type == 1 {
             continue;
         }
+        slots.push((slot, None));
+    }
 
-        // XInput 在部分 Xbox One / Series 无线、蓝牙或接收器连接上会返回
-        // BATTERY_TYPE_DISCONNECTED；先试 Windows.Gaming.Input 的 BatteryReport，
-        // 再退回 HID 原生报告的最后一字节。
-        match wgi::battery().or_else(hid::xbox_hid_battery) {
-            Some(level) => devices.push(Device {
-                id: format!("xinput:{slot}"),
-                name: format!("Xbox 控制器 {}", slot + 1),
-                capacity: level,
-                connected: true,
-                has_reading: true,
-                source: Source::Xbox,
-            }),
-            None => devices.push(Device {
-                id: format!("xinput:{slot}"),
-                name: format!("Xbox 控制器 {}", slot + 1),
-                capacity: 0,
-                connected: true,
-                has_reading: false,
-                source: Source::Xbox,
-            }),
-        }
+    // XInput 在部分 Xbox One / Series 无线、蓝牙或接收器连接上会返回
+    // BATTERY_TYPE_DISCONNECTED；先试 Windows.Gaming.Input 的 BatteryReport，
+    // 再退回 HID 原生报告的最后一字节。注意：两条回退路径拿到的都是
+    // "系统里第一个能读到的手柄"，无法对应到具体槽位——只有恰好一个手柄
+    // 待读取时才使用回退值；多个手柄同时待读取时全部显示"待读取"，
+    // 避免把 A 手柄的电量记到 B 手柄的历史曲线上。
+    let needs_fallback = slots.iter().filter(|(_, level)| level.is_none()).count();
+    let fallback_level = if needs_fallback == 1 {
+        wgi::battery().or_else(hid::xbox_hid_battery)
+    } else {
+        None
+    };
+
+    let mut devices = Vec::new();
+    for (slot, reading) in slots {
+        let level = reading.or(fallback_level);
+        devices.push(Device {
+            id: format!("xinput:{slot}"),
+            name: format!("Xbox 控制器 {}", slot + 1),
+            capacity: level.unwrap_or(0),
+            connected: true,
+            has_reading: level.is_some(),
+            source: Source::Xbox,
+        });
     }
     devices
 }
