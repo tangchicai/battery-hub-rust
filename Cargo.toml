@@ -3,6 +3,8 @@ name = "battery-hub-rust"
 version = "0.3.5"
 edition = "2021"
 description = "极简 Windows 蓝牙电量托盘工具"
+license = "MIT"
+repository = "https://github.com/tangchicai/battery-hub-rust"
 
 [lib]
 name = "battery_hub_rust"
