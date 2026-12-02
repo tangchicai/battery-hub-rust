@@ -1,0 +1,55 @@
+name: Windows Build
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ "v*" ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build Windows x64
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Test
+        run: cargo test --locked --release --all-targets
+
+      - name: Build release binaries
+        run: cargo build --locked --release --bins
+
+      - name: Package portable zip
+        shell: pwsh
+        run: |
+          $stage = "dist/BatteryHubRust-windows-x64"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target/release/battery-hub-rust.exe" $stage
+          Copy-Item "target/release/battery-dump.exe" $stage
+          Copy-Item "target/release/hid-dump.exe" $stage
+          Copy-Item "battery-dump.cmd" $stage
+          Copy-Item "README.md" $stage
+          Compress-Archive -Path "$stage/*" -DestinationPath "dist/BatteryHubRust-windows-x64.zip" -Force
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: BatteryHubRust-windows-x64
+          path: dist/BatteryHubRust-windows-x64.zip
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v3
+        with:
+          files: dist/BatteryHubRust-windows-x64.zip
+          generate_release_notes: true

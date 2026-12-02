@@ -1,0 +1,166 @@
+# Battery Hub Rust
+
+极简 Windows 电量托盘程序，用来替代 100 MB 的 Electron 版本。支持：
+
+- Windows 蓝牙设备电量
+- ATK 鼠标电量（BitMouse / Holtek / Compx / NearLink / Hechi / Waizowl）
+- Xbox 控制器电量（含 Xbox 无线适配器 / 2.4G 接收器）
+- 7 天 / 30 天电量历史曲线
+
+## 体积与依赖
+
+- `battery-hub-rust.exe`：约 **343 KiB**（单文件，无安装器）
+- 不依赖 Electron、Node.js、.NET 运行时
+- 只用 Windows 自带的 `cfgmgr32.dll`、`hid.dll`、`xinput1_4.dll`、`user32.dll`、`gdi32.dll`
+- 界面全部是原生 Win32 + GDI，没有引入 egui / Slint / Tauri / 图表库
+- 无第三方 crate，`cargo build --release` 即可复现
+
+## 使用
+
+1. 双击 `battery-hub-rust.exe`。
+2. 托盘出现图标后：
+   - **左键单击**：打开电量面板，查看设备列表和曲线
+   - **鼠标悬停**：tooltip 显示设备电量和来源
+   - **右键单击**：刷新 / 退出
+3. 面板左侧选择设备，右侧切换“近 7 天 / 近 30 天”；**在线设备排在最上面**，离线设备灰显并标注“离线”，读取失败标注“待读取”。面板支持拖拽边框调整大小和最大化，曲线区域会跟着伸缩，最小尺寸 780×460。
+4. 程序每 60 秒自动扫描一次；重复启动只会保留一个实例。
+5. 扫描和历史写入都在后台线程执行，不会卡住托盘菜单。
+
+### 升级注意
+
+如果旧版还在托盘里运行，先右键退出，或在任务管理器结束 `battery-hub-rust.exe`，再启动新版。否则单实例互斥会让新进程直接退出，看起来像“没有反应”。
+
+### 历史记录
+
+- 每 60 秒为在线设备追加一条采样，记录时间戳、设备 ID、电量。
+- `%LOCALAPPDATA%\BatteryHubRust\history.tsv`，追加式 TSV，不重写整份历史。
+- 滚动保留 30 天；文件超过 8 MB 时自动压缩一次。
+- 关闭面板不会停止记录；退出程序后停止，重新启动会继续读取已有历史。
+
+### ATK 鼠标
+
+ATK 设备通过 Windows HID 直接读取，不需要 ATK 官方软件常驻。已移植的协议：
+
+- BitMouse：`0xFF05/0x0001`，report 8
+- Holtek：`0xFF10/0x0001`，product `0x10f0/0x10f1/0x1178`
+- Compx：`0xFF02/0x0002` + `0xFF04/0x0002`
+- NearLink / Hechi / Waizowl：按型号表匹配
+
+接收器上的鼠标休眠、或协议暂时没有回应时，设备会保留为“待读取”，不会从列表里消失；连续两轮扫描都读不到才移除。
+
+### Xbox 控制器
+
+优先通过 Windows XInput 读取；XInput 返回 `BATTERY_TYPE_DISCONNECTED` 但 `XInputGetState` 仍为连接时，会先尝试 Windows.Gaming.Input 的 `Gamepad.TryGetBatteryReport()`，再回退读取 Xbox HID 输入报告的最后一个字节：
+
+- 支持 Xbox 无线适配器（2.4G 接收器）和部分蓝牙连接
+- XInput 电量档位映射为 5% / 35% / 65% / 100%
+- `BatteryReport` 的剩余容量 / 满电容量换算成 0–100%
+- HID 回退按原生 16 字节 GIP 载荷解析（Windows 读取时可能带 1 字节 report ID，共 17 字节），最后字节的低两位按 10% / 40% / 70% / 100% 映射
+- 有线手柄没有电池，不会显示
+- 两种方式都读不到时，手柄仍会以“待读取”出现在列表里，不再整行消失
+
+## 诊断
+
+### `battery-dump.exe`
+
+输出所有来源的当前结果，并附带 XInput 诊断。示例中的设备名、VID/PID/usage 和 HID 路径均已脱敏：
+
+```text
+[蓝牙]  Keyboard  82%  connected  bt:...
+[ATK]   ATK 鼠标  65%  connected  atk:...
+[Xbox]  Xbox 控制器 1  100%  connected  xinput:0
+--- xinput ---
+xinput: dll=xinput1_4.dll state_api=ok battery_api=ok
+slot0 state=ok(0x0) battery=ok(0x0) type=alkaline level=full
+...
+--- wgi ---
+Windows.Gaming.Input battery=67%
+--- xbox hid ---
+path=\\?\HID#VID_XXXX&PID_XXXX...
+len=17 last=Some(3) bytes=01 ...
+```
+
+没有设备时仍会输出 XInput 诊断。`state=not_connected(0x48F)` 表示该槽位没有已连接的 XInput 控制器；`type=wired` 表示系统认为手柄走有线、没有电池；`type=alkaline/nimh` 才会显示电量。若 XInput 返回 `type=disconnected` 但 `state=ok`，程序会先看 `--- wgi ---`（Windows.Gaming.Input 的 BatteryReport），再尝试 `--- xbox hid ---` 里的 HID 报告；`last` 是原始标志字节，低两位对应电量档位，`bytes` 是完整报告，便于确认解析是否正确。
+
+不想开终端时，直接双击 `battery-dump.cmd`，窗口会停在结果页。
+
+扫描 ATK 时可能需要几秒。`offline` 表示系统里有这个设备但当前未连接；`no-reading` 表示 HID 接口在、但这轮没有读到电量。
+
+### `hid-dump.exe`
+
+列出系统当前可读取的 HID 接口：
+
+```text
+XXXX:XXXX  page=XXXX  usage=XXXX  ATK 鼠标  \\?\HID#VID_XXXX...
+```
+
+如果 ATK 鼠标在系统里能看到、但 `battery-dump.exe` 没有电量，把 `hid-dump.exe` 的输出发出来，按真实 VID/PID/usage 继续对协议。
+
+## 更新
+
+### 0.3.5
+
+- XInput 报 `BATTERY_TYPE_DISCONNECTED` 但 `state=ok` 时，先调用 Windows.Gaming.Input 的 `Gamepad.TryGetBatteryReport()`，用剩余容量 / 满电容量计算百分比。
+- 保留 HID 报告回退；两条路径都读不到时继续显示“待读取”。
+- `battery-dump.exe` 增加 `--- wgi ---` 段，直接显示 Windows.Gaming.Input 返回的电量。
+
+### 0.3.4
+
+- XInput 报 `BATTERY_TYPE_DISCONNECTED` 但 `XInputGetState` 为连接时，新增 Xbox HID 输入报告回退：读取 16/17 字节原生报告的最后一个字节，低两位按 10% / 40% / 70% / 100% 映射。
+- 两种方式都读不到时，Xbox 手柄会显示为“待读取”，不再从设备列表消失。
+- `battery-dump.exe` 增加 `--- xbox hid ---` 段：HID 路径、报告长度、最后一字节和完整十六进制报告，便于确认真实设备的编码。
+
+### 0.3.3
+
+- `battery-dump.exe` 增加 XInput 槽位诊断：DLL、`XInputGetState` / `XInputGetBatteryInformation` 错误码、电池类型和档位。
+- 没有 Xbox 电量时会额外列出 Microsoft HID 接口，用于判断“系统看到了接收器但没有走 XInput”还是“接收器根本没被识别”。
+
+### 0.3.2
+
+- 面板改为可调整大小的原生 Win32 窗口：补上 `WS_THICKFRAME` / `WS_MAXIMIZEBOX`，支持拖拽边框和最大化。
+- 加入最小窗口尺寸 780×460，避免缩小时曲线和统计区域被裁切；最大化时曲线区域自动扩展。
+- 重新打开面板时保留最大化状态，不再强制恢复成普通大小。
+
+### 0.3.1
+
+- 设备列表改为**在线优先**：在线蓝牙 / ATK / Xbox 排在离线设备前面，避免被前 6 行截断。
+- 离线设备灰显并标注“离线”；ATK 接口存在但本轮读不到电量时显示“待读取”，不再整行消失。
+- 单次扫描漏掉的设备会保留两轮并标记离线，避免 ATK 接收器短暂休眠造成闪烁。
+- 历史只记录在线且读到电量的设备，离线和待读取设备不再写入重复采样。
+
+### 0.3.0
+
+- 新增原生 Win32 电量面板：设备列表、7 天 / 30 天曲线、最低 / 平均 / 最高统计。
+- 新增追加式历史存储，30 天滚动保留；不引入第三方 GUI / 图表库。
+- 托盘左键打开面板，右键保留“刷新 / 退出”。
+- 面板关闭只是隐藏，程序继续在托盘记录历史。
+
+### 0.2.1
+
+- 修复右键菜单打开时点“刷新”卡死：菜单弹出期间不再持有设备列表锁，避免扫描完成的 `WM_SCAN_DONE` 在同一线程重复加锁造成死锁。
+- 菜单改用 `TPM_RETURNCMD` 处理“刷新 / 退出”，不依赖菜单通知消息。
+
+## 构建
+
+已测试工具链：`rustc 1.100.1`，target `x86_64-pc-windows-gnu`。
+
+```powershell
+cargo build --release
+```
+
+产物：
+
+- `target\release\battery-hub-rust.exe`
+- `target\release\battery-dump.exe`
+- `target\release\hid-dump.exe`
+
+`Cargo.toml` 已开启 `opt-level="z"`、LTO、`strip`、`panic="abort"`。
+
+## 当前限制
+
+- ATK BitMouse 协议已在 ATK 鼠标上读到真实电量；Holtek / Compx / NearLink / Hechi / Waizowl 分支仍以代码和单测验证为主。
+- Xbox 的 Windows.Gaming.Input / HID 回退尚未在本机用真实接收器/手柄确认；`battery-dump` 会分别打印 `--- wgi ---` 和 `--- xbox hid ---` 供核对。
+- 只支持 Windows 已经能识别电量的设备；系统本身读不到电量的设备，这个工具也读不到。
+- 历史记录按设备 ID 关联；如果设备重装、换接收器或系统重新枚举出不同 ID，旧曲线会显示在旧 ID 下。
+- 没有自定义电池图标、开机启动、安装器和自动更新。
+- 程序未签名，Windows SmartScreen 可能提示。
