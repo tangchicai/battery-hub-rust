@@ -7,8 +7,9 @@ on:
   pull_request:
   workflow_dispatch:
 
+# 默认只读；只有发布 job 需要 contents: write。
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -47,8 +48,22 @@ jobs:
           path: dist/BatteryHubRust-windows-x64.zip
           if-no-files-found: error
 
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download build artifact
+        uses: actions/download-artifact@v7
+        with:
+          name: BatteryHubRust-windows-x64
+          path: dist
+
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v3
         with:
           files: dist/BatteryHubRust-windows-x64.zip
