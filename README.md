@@ -58,6 +58,7 @@ ATK 设备通过 Windows HID 直接读取，不需要 ATK 官方软件常驻。�
 - HID 回退按原生 16 字节 GIP 载荷解析（Windows 读取时可能带 1 字节 report ID，共 17 字节），最后字节的低两位按 10% / 40% / 70% / 100% 映射
 - 有线手柄没有电池，不会显示
 - 两种方式都读不到时，手柄仍会以“待读取”出现在列表里，不再整行消失
+- WGI / HID 回退读到的是“系统里第一个能读到的手柄”，无法对应槽位：只有恰好一个手柄待读取时才使用回退值；多个手柄同时待读取时全部显示“待读取”，避免电量串号
 
 ## 诊断
 
@@ -96,7 +97,19 @@ XXXX:XXXX  page=XXXX  usage=XXXX  ATK 鼠标  \\?\HID#VID_XXXX...
 
 如果 ATK 鼠标在系统里能看到、但 `battery-dump.exe` 没有电量，把 `hid-dump.exe` 的输出发出来，按真实 VID/PID/usage 继续对协议。
 
+**隐私提醒**：`hid-dump.exe` / `battery-dump.exe` 的输出包含完整设备路径（可能含设备序列号），蓝牙设备 ID（`BTHENUM\DEV_...`）内含蓝牙 MAC 地址。公开粘贴到 issue / 论坛前，请先把路径中的序列号和 `DEV_` 后面的地址打码，保留 VID/PID/usage 即可满足排查需要。
+
 ## 更新
+
+### 未发布
+
+- 修复 HID overlapped 读写超时后的内存安全隐患：取消 I/O 后等待 IRP 真正结束再释放缓冲，避免设备无响应时内核写入已释放内存。
+- Explorer 崩溃/重启后自动恢复托盘图标（监听 `TaskbarCreated`）。
+- 蓝牙连接状态改用 `System.Devices.Connected` 属性，不再用设备节点 IsPresent 一族属性误判在线。
+- 多个 Xbox 手柄同时待读取时不再共用回退读数，全部显示“待读取”，避免电量串号；单手柄回退只初始化一次 WGI。
+- 面板点击坐标按有符号 16 位解析，修复多显示器负坐标下的错位。
+- CI：发布拆分为独立 job，`contents: write` 仅授予发布 job，其余默认只读。
+- 补充 MIT LICENSE 与 Cargo.toml 元数据；README 增加诊断输出脱敏提醒。
 
 ### 0.3.5
 
