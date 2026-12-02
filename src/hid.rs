@@ -393,9 +393,11 @@ impl HidHandle {
                 }
                 if WaitForSingleObject(self.event, timeout_ms) != WAIT_OBJECT_0 {
                     CancelIoEx(self.handle, &mut overlapped);
-                    WaitForSingleObject(self.event, 1000);
+                    // 取消是异步的：必须等 IRP 真正结束（bWait=TRUE）才能返回，
+                    // 否则栈上的 overlapped 和读缓冲被释放后，内核可能继续
+                    // 往已释放内存写数据。取消后的等待通常会立即完成。
                     let mut transferred = 0u32;
-                    GetOverlappedResult(self.handle, &mut overlapped, &mut transferred, 0);
+                    GetOverlappedResult(self.handle, &mut overlapped, &mut transferred, 1);
                     return None;
                 }
                 let mut transferred = 0u32;
@@ -452,7 +454,10 @@ impl HidHandle {
                 }
                 if WaitForSingleObject(self.event, timeout_ms) != WAIT_OBJECT_0 {
                     CancelIoEx(self.handle, &mut overlapped);
-                    WaitForSingleObject(self.event, 1000);
+                    // 同 read()：等取消真正完成再返回，避免内核继续写入
+                    // 已释放的栈上 overlapped / 写缓冲。
+                    let mut transferred = 0u32;
+                    GetOverlappedResult(self.handle, &mut overlapped, &mut transferred, 1);
                     return false;
                 }
                 let mut transferred = 0u32;
