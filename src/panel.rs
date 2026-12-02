@@ -1007,8 +1007,10 @@ unsafe extern "system" fn panel_proc(
             0
         }
         WM_LBUTTONDOWN => {
-            let x = (lparam as u32 & 0xffff) as i32;
-            let y = ((lparam as u32 >> 16) & 0xffff) as i32;
+            // GET_X_LPARAM / GET_Y_LPARAM 语义：按有符号 16 位扩展，
+            // 多显示器负坐标时才不会取错位置。
+            let x = (lparam as u16) as i16 as i32;
+            let y = ((lparam >> 16) as u16) as i16 as i32;
             click(hwnd, x, y);
             0
         }
