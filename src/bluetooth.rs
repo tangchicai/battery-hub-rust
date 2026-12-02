@@ -92,14 +92,18 @@ const NAME_KEY: DEVPROPKEY = DEVPROPKEY {
     pid: 10,
 };
 
+// System.Devices.Connected（PKEY_Devices_Connected，Boolean）。
+// 旧实现用的 {83DA6326-...},15 是设备节点 IsPresent 一族的属性，而扫描已按
+// PRESENT 过滤，该值几乎恒为 true，反映不了蓝牙实际连接状态。
+// 定义见：https://learn.microsoft.com/en-us/windows/win32/properties/props-system-devices-connected
 const CONNECTED_KEY: DEVPROPKEY = DEVPROPKEY {
     fmtid: GUID {
-        data1: 0x83da_6326,
-        data2: 0x97a6,
-        data3: 0x4088,
-        data4: [0x94, 0x53, 0xa1, 0x92, 0x3f, 0x57, 0x3b, 0x29],
+        data1: 0x78c3_4fc8,
+        data2: 0x104a,
+        data3: 0x4aca,
+        data4: [0x9e, 0xa4, 0x52, 0x4d, 0x52, 0x99, 0x6e, 0x57],
     },
-    pid: 15,
+    pid: 55,
 };
 
 fn wide(value: &str) -> Vec<u16> {
@@ -199,6 +203,7 @@ pub fn scan() -> Vec<Device> {
             .map(|value| utf16_string(&value))
             .filter(|value| !value.trim().is_empty())
             .unwrap_or_else(|| "蓝牙设备".to_string());
+        // 属性缺失时视为在线，交由两轮 miss 机制兜底标记离线。
         let connected = read_property(api, node, &CONNECTED_KEY)
             .and_then(|value| value.first().copied())
             .map(|value| value != 0)
