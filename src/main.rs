@@ -5,7 +5,7 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::mem::{size_of, zeroed};
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use battery_hub_rust::{device, panel, state};
 
@@ -131,6 +131,7 @@ extern "system" {
     fn PostMessageW(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> i32;
     fn LoadIconW(instance: HINSTANCE, icon_name: *const u16) -> HICON;
     fn GetModuleHandleW(module_name: *const u16) -> HINSTANCE;
+    fn RegisterWindowMessageW(name: *const u16) -> u32;
 }
 
 #[link(name = "shell32")]
@@ -183,6 +184,8 @@ const ERROR_ALREADY_EXISTS: u32 = 183;
 const WM_SCAN_DONE: u32 = WM_APP + 2;
 
 static SCANNING: AtomicBool = AtomicBool::new(false);
+// Explorer 重启时广播的 "TaskbarCreated" 消息 ID，0 表示尚未注册。
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
 fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
@@ -415,7 +418,16 @@ unsafe extern "system" fn window_proc(
             PostQuitMessage(0);
             0
         }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        _ => {
+            let taskbar_created = TASKBAR_CREATED.load(Ordering::SeqCst);
+            if taskbar_created != 0 && msg == taskbar_created {
+                // Explorer 崩溃/重启后托盘图标会消失，重新添加。
+                add_tray(hwnd);
+                0
+            } else {
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+        }
     }
 }
 
@@ -470,6 +482,10 @@ fn main() {
         refresh(hwnd);
         let added = add_tray(hwnd);
         debug_log(&format!("tray_add={added}"));
+        TASKBAR_CREATED.store(
+            RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
+            Ordering::SeqCst,
+        );
         SetTimer(hwnd, TIMER_REFRESH, REFRESH_MS, None);
 
         let mut message: MSG = zeroed();
