@@ -52,6 +52,33 @@ struct MINMAXINFO {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct SYSTEMTIME {
+    year: u16,
+    month: u16,
+    day_of_week: u16,
+    day: u16,
+    hour: u16,
+    minute: u16,
+    second: u16,
+    milliseconds: u16,
+}
+
+#[repr(C)]
+struct FILETIME {
+    low: u32,
+    high: u32,
+}
+
+#[repr(C)]
+struct TRACKMOUSEEVENT {
+    cb_size: u32,
+    dw_flags: u32,
+    hwnd_track: HWND,
+    dw_hover_time: u32,
+}
+
+#[repr(C)]
 struct WNDCLASSW {
     style: u32,
     lpfn_wnd_proc: Option<unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT>,
@@ -91,6 +118,20 @@ extern "system" {
     fn ShowWindow(hwnd: HWND, command: i32) -> i32;
     fn IsIconic(hwnd: HWND) -> i32;
     fn SetForegroundWindow(hwnd: HWND) -> i32;
+    fn SetCapture(hwnd: HWND) -> HWND;
+    fn ReleaseCapture() -> i32;
+    fn ScreenToClient(hwnd: HWND, point: *mut POINT) -> i32;
+    fn TrackMouseEvent(event: *mut TRACKMOUSEEVENT) -> i32;
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn FileTimeToSystemTime(file_time: *const FILETIME, system_time: *mut SYSTEMTIME) -> i32;
+    fn SystemTimeToTzSpecificLocalTime(
+        zone: *const c_void,
+        utc: *const SYSTEMTIME,
+        local: *mut SYSTEMTIME,
+    ) -> i32;
 }
 
 #[link(name = "gdi32")]
@@ -99,7 +140,8 @@ extern "system" {
     fn CreatePen(style: i32, width: i32, color: u32) -> HPEN;
     fn DeleteObject(object: HGDIOBJ) -> i32;
     fn FillRect(hdc: HDC, rect: *const RECT, brush: HBRUSH) -> i32;
-    fn RoundRect(hdc: HDC, left: i32, top: i32, right: i32, bottom: i32, width: i32, height: i32) -> i32;
+    fn RoundRect(hdc: HDC, left: i32, top: i32, right: i32, bottom: i32, width: i32, height: i32)
+        -> i32;
     fn SetBkMode(hdc: HDC, mode: i32) -> i32;
     fn SetTextColor(hdc: HDC, color: u32) -> u32;
     fn TextOutW(hdc: HDC, x: i32, y: i32, text: *const u16, length: i32) -> i32;
@@ -134,8 +176,17 @@ const WM_PAINT: u32 = 0x000F;
 const WM_ERASEBKGND: u32 = 0x0014;
 const WM_GETMINMAXINFO: u32 = 0x0024;
 const WM_LBUTTONDOWN: u32 = 0x0201;
+const WM_LBUTTONUP: u32 = 0x0202;
+const WM_LBUTTONDBLCLK: u32 = 0x0203;
+const WM_MOUSEMOVE: u32 = 0x0200;
+const WM_MOUSEWHEEL: u32 = 0x020A;
+const WM_CAPTURECHANGED: u32 = 0x0215;
+const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_SIZE: u32 = 0x0005;
 
+const CS_DBLCLKS: u32 = 0x0008;
+const TME_LEAVE: u32 = 0x0000_0002;
+const WHEEL_DELTA: i32 = 120;
 const SW_HIDE: i32 = 0;
 const SW_SHOW: i32 = 5;
 const SW_RESTORE: i32 = 9;
@@ -155,11 +206,15 @@ const CLEARTYPE_QUALITY: u32 = 5;
 const DEFAULT_PITCH: u32 = 0;
 const FF_DONTCARE: u32 = 0;
 
+const SECONDS_PER_DAY: u64 = 24 * 60 * 60;
+const MIN_VIEW_SPAN: u64 = 600;
+
 const COLOR_BG: u32 = rgb(248, 246, 245);
 const COLOR_CARD: u32 = rgb(255, 255, 255);
 const COLOR_TEXT: u32 = rgb(32, 36, 41);
 const COLOR_MUTED: u32 = rgb(112, 120, 130);
 const COLOR_GRID: u32 = rgb(227, 231, 236);
+const COLOR_AXIS: u32 = rgb(202, 209, 217);
 const COLOR_ACCENT: u32 = rgb(237, 123, 47);
 const COLOR_SELECTED: u32 = rgb(253, 240, 229);
 
@@ -167,11 +222,31 @@ static PANEL: AtomicIsize = AtomicIsize::new(0);
 static UI: Mutex<UiState> = Mutex::new(UiState {
     selected: None,
     range_days: 7,
+    view: ViewMode::Auto,
+    dragging: false,
+    drag_x: 0,
+    hover: None,
+    tracking_leave: false,
 });
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ViewMode {
+    /// 默认视图：数据只占一小段时自动贴合数据，否则显示整个区间。
+    Auto,
+    /// 明确的整个区间视图（双击复位后进入）。
+    Full,
+    /// 用户缩放/平移后的视图，保存可见时长和右边缘距现在的秒数。
+    Custom { span: u64, offset: u64 },
+}
 
 struct UiState {
     selected: Option<String>,
     range_days: u32,
+    view: ViewMode,
+    dragging: bool,
+    drag_x: i32,
+    hover: Option<POINT>,
+    tracking_leave: bool,
 }
 
 fn wide(value: &str) -> Vec<u16> {
@@ -185,13 +260,18 @@ fn panel_hwnd() -> HWND {
     PANEL.load(Ordering::SeqCst) as HWND
 }
 
+fn lock_ui() -> std::sync::MutexGuard<'static, UiState> {
+    UI.lock().unwrap_or_else(|error| error.into_inner())
+}
+
 pub fn create(instance: HINSTANCE) {
     if !panel_hwnd().is_null() {
         return;
     }
     let class_name = wide("BatteryHubRustPanel");
     let class = WNDCLASSW {
-        style: 0,
+        // 需要 CS_DBLCLKS，双击曲线区域才会收到 WM_LBUTTONDBLCLK。
+        style: CS_DBLCLKS,
         lpfn_wnd_proc: Some(panel_proc),
         cb_cls_extra: 0,
         cb_wnd_extra: 0,
@@ -436,7 +516,7 @@ fn source_color(source: Source) -> u32 {
 }
 
 fn selected_device(devices: &[Device]) -> Option<String> {
-    let mut ui = UI.lock().unwrap_or_else(|error| error.into_inner());
+    let mut ui = lock_ui();
     if ui
         .selected
         .as_ref()
@@ -448,9 +528,137 @@ fn selected_device(devices: &[Device]) -> Option<String> {
 }
 
 fn selected_range() -> u32 {
-    UI.lock()
-        .map(|ui| ui.range_days)
-        .unwrap_or(7)
+    lock_ui().range_days
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+fn max_span(range_days: u32) -> u64 {
+    u64::from(range_days.max(1)) * SECONDS_PER_DAY
+}
+
+fn clamp_view(span: u64, offset: u64, max: u64) -> (u64, u64) {
+    let span = span.clamp(MIN_VIEW_SPAN.min(max), max);
+    let offset = offset.min(max.saturating_sub(span));
+    (span, offset)
+}
+
+/// 数据只覆盖很短一段时，默认贴合数据，而不是把几小时压进 7 天的横轴。
+fn auto_view(samples: &[Sample], now: u64, max: u64) -> Option<(u64, u64)> {
+    let first = samples.first()?.at;
+    let last = samples.last()?.at;
+    let raw = last.saturating_sub(first);
+    if raw == 0 || raw.saturating_mul(3) >= max {
+        return None;
+    }
+    let pad = (raw / 8).max(300);
+    let span = (raw + pad * 2).clamp(MIN_VIEW_SPAN, max);
+    let end = last.saturating_add(pad).min(now);
+    let offset = now.saturating_sub(end).min(max.saturating_sub(span));
+    Some((span, offset))
+}
+
+fn resolve_view(range_days: u32, samples: &[Sample], now: u64) -> (u64, u64) {
+    let max = max_span(range_days);
+    let mode = lock_ui().view;
+    match mode {
+        ViewMode::Full => (max, 0),
+        ViewMode::Custom { span, offset } => clamp_view(span, offset, max),
+        ViewMode::Auto => auto_view(samples, now, max)
+            .map(|(span, offset)| clamp_view(span, offset, max))
+            .unwrap_or((max, 0)),
+    }
+}
+
+/// Unix 秒 -> 本地时间。失败时返回 None，由调用方退化成 UTC。
+fn local_time(ts: u64) -> Option<SYSTEMTIME> {
+    const EPOCH_DIFF: u64 = 11_644_473_600;
+    let ticks = (u128::from(ts) + u128::from(EPOCH_DIFF)) * 10_000_000;
+    let file_time = FILETIME {
+        low: (ticks & 0xFFFF_FFFF) as u32,
+        high: (ticks >> 32) as u32,
+    };
+    let mut utc = SYSTEMTIME::default();
+    let mut local = SYSTEMTIME::default();
+    unsafe {
+        if FileTimeToSystemTime(&file_time, &mut utc) == 0 {
+            return None;
+        }
+        if SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) == 0 {
+            return None;
+        }
+    }
+    Some(local)
+}
+
+fn seconds_of_day(st: &SYSTEMTIME) -> u64 {
+    u64::from(st.hour) * 3600 + u64::from(st.minute) * 60 + u64::from(st.second)
+}
+
+fn format_clock(st: &SYSTEMTIME) -> String {
+    format!("{:02}:{:02}", st.hour, st.minute)
+}
+
+fn format_datetime(ts: u64, with_date: bool) -> String {
+    match local_time(ts) {
+        Some(st) => {
+            if with_date {
+                format!("{}月{}日 {}", st.month, st.day, format_clock(&st))
+            } else {
+                format_clock(&st)
+            }
+        }
+        None => {
+            let seconds = ts % SECONDS_PER_DAY;
+            format!("{:02}:{:02}", seconds / 3600, (seconds % 3600) / 60)
+        }
+    }
+}
+
+/// 选一个让刻度数量不超过 max_ticks 的“整”步长。
+fn tick_step(span: u64, max_ticks: usize) -> u64 {
+    const STEPS: [u64; 16] = [
+        60, 120, 300, 600, 900, 1_800, 3_600, 7_200, 10_800, 21_600, 43_200, 86_400, 172_800,
+        259_200, 345_600, 604_800,
+    ];
+    let max_ticks = max_ticks.max(1) as u64;
+    for step in STEPS {
+        if span / step <= max_ticks {
+            return step;
+        }
+    }
+    STEPS[STEPS.len() - 1]
+}
+
+/// 按本地时间的整点/整日对齐刻度。
+fn build_ticks(start: u64, end: u64, max_ticks: usize) -> Vec<(u64, String)> {
+    let span = end.saturating_sub(start).max(1);
+    let step = tick_step(span, max_ticks);
+    let Some(local) = local_time(start) else {
+        return Vec::new();
+    };
+    let midnight = start.saturating_sub(seconds_of_day(&local));
+    let mut at = midnight + (start.saturating_sub(midnight) + step - 1) / step * step;
+    let mut ticks = Vec::new();
+    while at <= end && ticks.len() < 64 {
+        if let Some(st) = local_time(at) {
+            let label = if step >= SECONDS_PER_DAY {
+                format!("{}月{}日", st.month, st.day)
+            } else if span > SECONDS_PER_DAY {
+                format!("{}/{} {}", st.month, st.day, format_clock(&st))
+            } else {
+                format_clock(&st)
+            };
+            ticks.push((at, label));
+        }
+        at += step;
+    }
+    ticks
 }
 
 fn paint(hwnd: HWND) {
@@ -745,12 +953,19 @@ fn paint(hwnd: HWND) {
             font_small,
         );
 
+        let samples = state::samples(&selected_id);
+        let now = now_secs();
+        let (span, offset) = resolve_view(range_days, &samples, now);
+        let end = now.saturating_sub(offset);
+        let start = end.saturating_sub(span);
+        let hover = lock_ui().hover;
         draw_chart(
             hdc,
             &layout,
             device.source,
-            &state::samples(&selected_id),
-            range_days,
+            &samples,
+            (start, end),
+            hover,
             font_small,
             font_body,
         );
@@ -819,11 +1034,16 @@ fn draw_chart(
     layout: &Layout,
     source: Source,
     samples: &[Sample],
-    range_days: u32,
+    view: (u64, u64),
+    hover: Option<POINT>,
     font_small: HFONT,
     font_body: HFONT,
 ) {
     let plot = layout.plot;
+    let start = view.0.max(1);
+    let end = view.1.max(start + 1);
+    let now = now_secs();
+
     fill_rect(hdc, &plot, rgb(251, 252, 253));
     for step in 0..=4 {
         let y = plot.top + (plot.bottom - plot.top) * step / 4;
@@ -841,37 +1061,79 @@ fn draw_chart(
     }
     line(hdc, plot.left, plot.bottom, plot.right, plot.bottom, COLOR_GRID, 1);
 
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0);
-    let start = now.saturating_sub(u64::from(range_days) * 24 * 60 * 60);
-    let visible: Vec<Sample> = samples
-        .iter()
-        .copied()
-        .filter(|sample| sample.at >= start && sample.at <= now.saturating_add(60))
-        .collect();
+    let duration = end.saturating_sub(start).max(1) as f64;
+    let width_px = (plot.right - plot.left).max(1) as f64;
+    let height_px = (plot.bottom - plot.top).max(1) as f64;
+    let x_of = |at: u64| -> i32 {
+        let ratio = (at.saturating_sub(start) as f64 / duration).clamp(0.0, 1.0);
+        plot.left + (ratio * width_px) as i32
+    };
+    let y_of = |capacity: u8| -> i32 {
+        plot.bottom - ((capacity.min(100) as f64 / 100.0) * height_px) as i32
+    };
 
+    // 两端显示真实时间，替代原来的“7 天前 / 现在”。
+    let left_label = format_datetime(start, true);
     text(
         hdc,
         font_small,
         COLOR_MUTED,
         plot.left,
         plot.bottom + 9,
-        &format!("{} 天前", range_days),
+        &left_label,
     );
-    let now_width = text_width(hdc, font_small, "现在");
+    let right_label = if end.saturating_add(60) >= now {
+        "现在".to_string()
+    } else {
+        format_datetime(end, true)
+    };
+    let right_width = text_width(hdc, font_small, &right_label);
     text(
         hdc,
         font_small,
         COLOR_MUTED,
-        plot.right - now_width,
+        plot.right - right_width,
         plot.bottom + 9,
-        "现在",
+        &right_label,
     );
 
+    // 中间刻度按本地时间对齐，缩放后仍然可读。
+    let max_ticks = (((plot.right - plot.left) / 80).max(2)) as usize;
+    let mut occupied = plot.left + text_width(hdc, font_small, &left_label) + 14;
+    let right_edge = plot.right - right_width - 14;
+    for (at, label) in build_ticks(start, end, max_ticks) {
+        let x = x_of(at);
+        let width = text_width(hdc, font_small, &label);
+        let label_left = x - width / 2;
+        if label_left < occupied || label_left + width > right_edge {
+            continue;
+        }
+        line(hdc, x, plot.bottom, x, plot.bottom + 4, COLOR_AXIS, 1);
+        text(
+            hdc,
+            font_small,
+            COLOR_MUTED,
+            label_left,
+            plot.bottom + 9,
+            &label,
+        );
+        occupied = label_left + width + 14;
+    }
+
+    let visible: Vec<Sample> = samples
+        .iter()
+        .copied()
+        .filter(|sample| sample.at >= start && sample.at <= end.saturating_add(60))
+        .collect();
+
+    // 统计文字占用的右边界，画提示时用来避让。
+    let mut stats_right = layout.chart.left + 24;
     if visible.is_empty() {
-        let message = "还没有历史数据，保持程序运行即可开始记录";
+        let message = if samples.is_empty() {
+            "还没有历史数据，保持程序运行即可开始记录"
+        } else {
+            "这个时间段没有采样，滚轮缩小或双击复位"
+        };
         let width = text_width(hdc, font_body, message);
         text(
             hdc,
@@ -881,65 +1143,129 @@ fn draw_chart(
             plot.top + (plot.bottom - plot.top) / 2 - 8,
             message,
         );
-        return;
-    }
-
-    let color = source_color(source);
-    let mut segments: Vec<Vec<POINT>> = Vec::new();
-    let mut current: Vec<POINT> = Vec::new();
-    let mut previous_at: Option<u64> = None;
-    let duration = now.saturating_sub(start).max(1) as f64;
-    let width = (plot.right - plot.left).max(1) as f64;
-    let height = (plot.bottom - plot.top).max(1) as f64;
-
-    for sample in &visible {
-        if let Some(previous) = previous_at {
-            if sample.at.saturating_sub(previous) > 1800 && !current.is_empty() {
-                segments.push(std::mem::take(&mut current));
+    } else {
+        let color = source_color(source);
+        let mut segments: Vec<Vec<POINT>> = Vec::new();
+        let mut current: Vec<POINT> = Vec::new();
+        let mut previous_at: Option<u64> = None;
+        for sample in &visible {
+            if let Some(previous) = previous_at {
+                if sample.at.saturating_sub(previous) > 1800 && !current.is_empty() {
+                    segments.push(std::mem::take(&mut current));
+                }
+            }
+            current.push(POINT {
+                x: x_of(sample.at),
+                y: y_of(sample.capacity),
+            });
+            previous_at = Some(sample.at);
+        }
+        if !current.is_empty() {
+            segments.push(current);
+        }
+        for segment in &segments {
+            if segment.len() == 1 {
+                dot(hdc, segment[0].x, segment[0].y, color);
+            } else {
+                polyline(hdc, segment, color);
             }
         }
-        let x = plot.left + ((sample.at.saturating_sub(start) as f64 / duration) * width) as i32;
-        let y = plot.bottom - ((sample.capacity.min(100) as f64 / 100.0) * height) as i32;
-        current.push(POINT { x, y });
-        previous_at = Some(sample.at);
-    }
-    if !current.is_empty() {
-        segments.push(current);
-    }
-    for segment in &segments {
-        if segment.len() == 1 {
-            dot(hdc, segment[0].x, segment[0].y, color);
-        } else {
-            polyline(hdc, segment, color);
+
+        let minimum = visible.iter().map(|sample| sample.capacity).min().unwrap_or(0);
+        let maximum = visible.iter().map(|sample| sample.capacity).max().unwrap_or(0);
+        let average = visible
+            .iter()
+            .map(|sample| u32::from(sample.capacity))
+            .sum::<u32>()
+            / visible.len().max(1) as u32;
+        let stats = format!(
+            "最低 {}%    平均 {}%    最高 {}%    {} 个采样",
+            minimum,
+            average,
+            maximum,
+            visible.len()
+        );
+        text(
+            hdc,
+            font_small,
+            COLOR_MUTED,
+            layout.chart.left + 24,
+            layout.chart.bottom - 32,
+            &stats,
+        );
+        stats_right = layout.chart.left + 24 + text_width(hdc, font_small, &stats);
+
+        if let Some(point) = hover {
+            if point_in(&plot, point.x, point.y) {
+                let mut nearest: Option<(i32, Sample)> = None;
+                for sample in &visible {
+                    let distance = (x_of(sample.at) - point.x).abs();
+                    if nearest.as_ref().map_or(true, |(best, _)| distance < *best) {
+                        nearest = Some((distance, *sample));
+                    }
+                }
+                if let Some((distance, sample)) = nearest {
+                    if distance <= 60 {
+                        let x = x_of(sample.at);
+                        let y = y_of(sample.capacity);
+                        line(hdc, x, plot.top, x, plot.bottom, COLOR_AXIS, 1);
+                        dot(hdc, x, y, color);
+                        let label =
+                            format!("{}  {}%", format_datetime(sample.at, true), sample.capacity);
+                        let box_width = text_width(hdc, font_small, &label) + 18;
+                        let box_height = 24;
+                        let mut box_left = x + 12;
+                        if box_left + box_width > plot.right {
+                            box_left = x - box_width - 12;
+                        }
+                        if box_left < plot.left {
+                            box_left = plot.left + 4;
+                        }
+                        let box_top = plot.top + 10;
+                        let box_rect = RECT {
+                            left: box_left,
+                            top: box_top,
+                            right: box_left + box_width,
+                            bottom: box_top + box_height,
+                        };
+                        round_rect(hdc, &box_rect, COLOR_TEXT, 8);
+                        text(
+                            hdc,
+                            font_small,
+                            COLOR_CARD,
+                            box_left + 9,
+                            box_top + 5,
+                            &label,
+                        );
+                    }
+                }
+            }
         }
     }
 
-    let minimum = visible.iter().map(|sample| sample.capacity).min().unwrap_or(0);
-    let maximum = visible.iter().map(|sample| sample.capacity).max().unwrap_or(0);
-    let average = visible.iter().map(|sample| u32::from(sample.capacity)).sum::<u32>()
-        / visible.len().max(1) as u32;
-    let stats = format!(
-        "最低 {}%    平均 {}%    最高 {}%    {} 个采样",
-        minimum,
-        average,
-        maximum,
-        visible.len()
-    );
-    text(
-        hdc,
-        font_small,
-        COLOR_MUTED,
-        layout.chart.left + 24,
-        layout.chart.bottom - 32,
-        &stats,
-    );
+    // 空间够才画操作提示，避免和左侧统计文字打架。
+    for hint in ["滚轮缩放 · 拖动平移 · 双击复位", "滚轮缩放 · 双击复位"] {
+        let hint_width = text_width(hdc, font_small, hint);
+        let left = layout.chart.right - 24 - hint_width;
+        if left > stats_right + 16 {
+            text(
+                hdc,
+                font_small,
+                COLOR_MUTED,
+                left,
+                layout.chart.bottom - 32,
+                hint,
+            );
+            break;
+        }
+    }
 }
 
 fn point_in(rect: &RECT, x: i32, y: i32) -> bool {
     x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom
 }
 
-fn click(hwnd: HWND, x: i32, y: i32) {
+fn plot_layout(hwnd: HWND) -> (Layout, bool) {
     let mut client = RECT {
         left: 0,
         top: 0,
@@ -949,14 +1275,175 @@ fn click(hwnd: HWND, x: i32, y: i32) {
     unsafe {
         GetClientRect(hwnd, &mut client);
     }
-    let layout = layout(&client);
+    (layout(&client), client.right > 0)
+}
+
+fn zoom(hwnd: HWND, x: i32, y: i32, delta: i32) {
+    let (layout, ok) = plot_layout(hwnd);
+    if !ok || !point_in(&layout.plot, x, y) {
+        return;
+    }
+    let mut steps = delta / WHEEL_DELTA;
+    if steps == 0 && delta != 0 {
+        steps = if delta > 0 { 1 } else { -1 };
+    }
+    if steps == 0 {
+        return;
+    }
+
+    let range = selected_range();
+    let max = max_span(range);
+    let now = now_secs();
+    let devices = state::devices();
+    let Some(selected_id) = selected_device(&devices) else {
+        return;
+    };
+    let samples = state::samples(&selected_id);
+    let (span, offset) = resolve_view(range, &samples, now);
+
+    let width = (layout.plot.right - layout.plot.left).max(1) as f64;
+    let ratio = ((x - layout.plot.left) as f64 / width).clamp(0.0, 1.0);
+    let factor = 1.35_f64.powi(-steps);
+    let new_span = ((span as f64) * factor).round().clamp(1.0, max as f64) as u64;
+
+    let view_end = now.saturating_sub(offset);
+    let view_start = view_end.saturating_sub(span);
+    let anchor = view_start as f64 + ratio * span as f64;
+    let new_start = (anchor - ratio * new_span as f64).max(0.0);
+    let new_end = new_start + new_span as f64;
+    let new_offset = now.saturating_sub(new_end.max(0.0) as u64);
+
+    let (span, offset) = clamp_view(new_span, new_offset, max);
+    let mut ui = lock_ui();
+    ui.view = if span >= max {
+        ViewMode::Full
+    } else {
+        ViewMode::Custom { span, offset }
+    };
+    drop(ui);
+    unsafe {
+        InvalidateRect(hwnd, null_mut(), 0);
+    }
+}
+
+fn pan(hwnd: HWND, dx: i32) {
+    if dx == 0 {
+        return;
+    }
+    let (layout, ok) = plot_layout(hwnd);
+    if !ok {
+        return;
+    }
+    let range = selected_range();
+    let max = max_span(range);
+    let now = now_secs();
+    let devices = state::devices();
+    let Some(selected_id) = selected_device(&devices) else {
+        return;
+    };
+    let samples = state::samples(&selected_id);
+    let (span, offset) = resolve_view(range, &samples, now);
+    if span >= max {
+        return;
+    }
+    let width = (layout.plot.right - layout.plot.left).max(1) as f64;
+    let shift = f64::from(dx) * span as f64 / width;
+    let limit = max.saturating_sub(span) as f64;
+    let offset = (offset as f64 + shift).clamp(0.0, limit) as u64;
+    let mut ui = lock_ui();
+    ui.view = ViewMode::Custom { span, offset };
+    drop(ui);
+    unsafe {
+        InvalidateRect(hwnd, null_mut(), 0);
+    }
+}
+
+fn on_mouse_move(hwnd: HWND, x: i32, y: i32) {
+    let (layout, ok) = plot_layout(hwnd);
+    if !ok {
+        return;
+    }
+    let drag = {
+        let mut ui = lock_ui();
+        if ui.dragging {
+            let dx = x - ui.drag_x;
+            ui.drag_x = x;
+            Some(dx)
+        } else {
+            None
+        }
+    };
+    if let Some(dx) = drag {
+        pan(hwnd, dx);
+    }
+
+    let inside = point_in(&layout.plot, x, y);
+    let mut track_leave = false;
+    let mut changed = false;
+    {
+        let mut ui = lock_ui();
+        let next = if inside { Some(POINT { x, y }) } else { None };
+        let same = match (ui.hover, next) {
+            (Some(a), Some(b)) => a.x == b.x && a.y == b.y,
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            ui.hover = next;
+            changed = true;
+        }
+        if inside && !ui.tracking_leave {
+            ui.tracking_leave = true;
+            track_leave = true;
+        }
+    }
+    if track_leave {
+        let mut event = TRACKMOUSEEVENT {
+            cb_size: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+            dw_flags: TME_LEAVE,
+            hwnd_track: hwnd,
+            dw_hover_time: 0,
+        };
+        unsafe {
+            TrackMouseEvent(&mut event);
+        }
+    }
+    if changed {
+        unsafe {
+            InvalidateRect(hwnd, null_mut(), 0);
+        }
+    }
+}
+
+fn click(hwnd: HWND, x: i32, y: i32) {
+    let (layout, ok) = plot_layout(hwnd);
+    if !ok {
+        return;
+    }
+
+    if point_in(&layout.plot, x, y) {
+        unsafe {
+            SetCapture(hwnd);
+        }
+        let mut ui = lock_ui();
+        ui.dragging = true;
+        ui.drag_x = x;
+        ui.hover = Some(POINT { x, y });
+        drop(ui);
+        unsafe {
+            InvalidateRect(hwnd, null_mut(), 0);
+        }
+        return;
+    }
+
     let devices = state::devices();
 
     if point_in(&layout.tab7, x, y) || point_in(&layout.tab30, x, y) {
         let days = if point_in(&layout.tab7, x, y) { 7 } else { 30 };
-        if let Ok(mut ui) = UI.lock() {
-            ui.range_days = days;
-        }
+        let mut ui = lock_ui();
+        ui.range_days = days;
+        ui.view = ViewMode::Auto;
+        drop(ui);
         unsafe {
             InvalidateRect(hwnd, null_mut(), 0);
         }
@@ -971,9 +1458,10 @@ fn click(hwnd: HWND, x: i32, y: i32) {
         let index = ((y - layout.sidebar.top) / layout.row_height) as usize;
         if index < 6 {
             if let Some(device) = devices.get(index) {
-                if let Ok(mut ui) = UI.lock() {
-                    ui.selected = Some(device.id.clone());
-                }
+                let mut ui = lock_ui();
+                ui.selected = Some(device.id.clone());
+                ui.view = ViewMode::Auto;
+                drop(ui);
                 unsafe {
                     InvalidateRect(hwnd, null_mut(), 0);
                 }
@@ -1014,11 +1502,88 @@ unsafe extern "system" fn panel_proc(
             click(hwnd, x, y);
             0
         }
+        WM_LBUTTONUP => {
+            {
+                let mut ui = lock_ui();
+                ui.dragging = false;
+            }
+            unsafe {
+                ReleaseCapture();
+            }
+            0
+        }
+        WM_LBUTTONDBLCLK => {
+            let x = (lparam as u16) as i16 as i32;
+            let y = ((lparam >> 16) as u16) as i16 as i32;
+            let (layout, _) = plot_layout(hwnd);
+            if point_in(&layout.plot, x, y) {
+                let mut ui = lock_ui();
+                ui.view = ViewMode::Full;
+                ui.dragging = false;
+                drop(ui);
+                unsafe {
+                    InvalidateRect(hwnd, null_mut(), 0);
+                }
+            }
+            0
+        }
+        WM_MOUSEMOVE => {
+            let x = (lparam as u16) as i16 as i32;
+            let y = ((lparam >> 16) as u16) as i16 as i32;
+            on_mouse_move(hwnd, x, y);
+            0
+        }
+        WM_MOUSEWHEEL => {
+            let x = (lparam as u16) as i16 as i32;
+            let y = ((lparam >> 16) as u16) as i16 as i32;
+            let delta = ((wparam >> 16) as u16) as i16 as i32;
+            let mut point = POINT { x, y };
+            unsafe {
+                ScreenToClient(hwnd, &mut point);
+            }
+            zoom(hwnd, point.x, point.y, delta);
+            0
+        }
+        WM_MOUSELEAVE => {
+            {
+                let mut ui = lock_ui();
+                ui.hover = None;
+                ui.tracking_leave = false;
+            }
+            InvalidateRect(hwnd, null_mut(), 0);
+            0
+        }
+        WM_CAPTURECHANGED => {
+            lock_ui().dragging = false;
+            0
+        }
         WM_CLOSE => {
             ShowWindow(hwnd, SW_HIDE);
             0
         }
         WM_DESTROY => 0,
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{clamp_view, tick_step, MIN_VIEW_SPAN, SECONDS_PER_DAY};
+
+    #[test]
+    fn clamps_view_into_range() {
+        let max = 7 * SECONDS_PER_DAY;
+        assert_eq!(clamp_view(10, 0, max), (MIN_VIEW_SPAN, 0));
+        assert_eq!(clamp_view(max * 2, 0, max), (max, 0));
+        assert_eq!(clamp_view(3600, max, max), (3600, max - 3600));
+        assert_eq!(clamp_view(3600, 600, max), (3600, 600));
+    }
+
+    #[test]
+    fn picks_readable_tick_steps() {
+        assert_eq!(tick_step(SECONDS_PER_DAY * 7, 7), SECONDS_PER_DAY);
+        assert_eq!(tick_step(SECONDS_PER_DAY * 30, 7), 4 * SECONDS_PER_DAY);
+        assert_eq!(tick_step(4 * 3600, 6), 3600);
+        assert_eq!(tick_step(600, 6), 120);
     }
 }
