@@ -604,6 +604,13 @@ fn format_clock(st: &SYSTEMTIME) -> String {
     format!("{:02}:{:02}", st.hour, st.minute)
 }
 
+fn same_local_day(first: u64, second: u64) -> bool {
+    match (local_time(first), local_time(second)) {
+        (Some(a), Some(b)) => a.year == b.year && a.month == b.month && a.day == b.day,
+        _ => true,
+    }
+}
+
 fn format_datetime(ts: u64, with_date: bool) -> String {
     match local_time(ts) {
         Some(st) => {
@@ -1072,8 +1079,10 @@ fn draw_chart(
         plot.bottom - ((capacity.min(100) as f64 / 100.0) * height_px) as i32
     };
 
-    // 两端显示真实时间，替代原来的“7 天前 / 现在”。
-    let left_label = format_datetime(start, true);
+    // 两端显示真实时间，替代原来的“7 天前 / 现在”。区间不足一天时只显示时分，
+    // 把横轴空间留给刻度。
+    let with_date = end.saturating_sub(start) >= SECONDS_PER_DAY || !same_local_day(start, end);
+    let left_label = format_datetime(start, with_date);
     text(
         hdc,
         font_small,
@@ -1085,7 +1094,7 @@ fn draw_chart(
     let right_label = if end.saturating_add(60) >= now {
         "现在".to_string()
     } else {
-        format_datetime(end, true)
+        format_datetime(end, with_date)
     };
     let right_width = text_width(hdc, font_small, &right_label);
     text(
@@ -1098,7 +1107,7 @@ fn draw_chart(
     );
 
     // 中间刻度按本地时间对齐，缩放后仍然可读。
-    let max_ticks = (((plot.right - plot.left) / 80).max(2)) as usize;
+    let max_ticks = (((plot.right - plot.left) / 70).max(2)) as usize;
     let mut occupied = plot.left + text_width(hdc, font_small, &left_label) + 14;
     let right_edge = plot.right - right_width - 14;
     for (at, label) in build_ticks(start, end, max_ticks) {
@@ -1518,7 +1527,8 @@ unsafe extern "system" fn panel_proc(
             let (layout, _) = plot_layout(hwnd);
             if point_in(&layout.plot, x, y) {
                 let mut ui = lock_ui();
-                ui.view = ViewMode::Full;
+                // 复位回到默认的“贴合数据”视图；要看整个区间用滚轮缩小即可。
+                ui.view = ViewMode::Auto;
                 ui.dragging = false;
                 drop(ui);
                 unsafe {
