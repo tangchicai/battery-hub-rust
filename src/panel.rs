@@ -168,7 +168,23 @@ extern "system" {
     fn GetTextExtentPoint32W(hdc: HDC, text: *const u16, length: i32, size: *mut SIZE) -> i32;
     fn Ellipse(hdc: HDC, left: i32, top: i32, right: i32, bottom: i32) -> i32;
     fn GetStockObject(object: i32) -> HGDIOBJ;
+    fn CreateCompatibleDC(hdc: HDC) -> HDC;
+    fn CreateCompatibleBitmap(hdc: HDC, width: i32, height: i32) -> HGDIOBJ;
+    fn BitBlt(
+        dest: HDC,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        src: HDC,
+        src_x: i32,
+        src_y: i32,
+        rop: u32,
+    ) -> i32;
+    fn DeleteDC(hdc: HDC) -> i32;
 }
+
+const SRCCOPY: u32 = 0x00CC_0020;
 
 const WM_DESTROY: u32 = 0x0002;
 const WM_CLOSE: u32 = 0x0010;
@@ -684,13 +700,32 @@ fn paint(hwnd: HWND) {
         }
         return;
     }
-    let hdc = unsafe { GetDC(hwnd) };
-    if hdc.is_null() {
+    let win_dc = unsafe { GetDC(hwnd) };
+    if win_dc.is_null() {
         unsafe {
             ValidateRect(hwnd, null_mut());
         }
         return;
     }
+
+    // 双缓冲：整屏先画在内存位图上，最后一次 BitBlt 送到窗口。
+    // 没有这一层时，鼠标每次移动触发的重绘会先露出背景再画内容，看起来就是一直闪。
+    let mem_dc = unsafe { CreateCompatibleDC(win_dc) };
+    let bitmap = if mem_dc.is_null() {
+        null_mut()
+    } else {
+        unsafe { CreateCompatibleBitmap(win_dc, client.right, client.bottom) }
+    };
+    let previous = if bitmap.is_null() {
+        null_mut()
+    } else {
+        unsafe { SelectObject(mem_dc, bitmap) }
+    };
+    let hdc = if mem_dc.is_null() || bitmap.is_null() {
+        win_dc
+    } else {
+        mem_dc
+    };
 
     let font_title = unsafe {
         CreateFontW(
@@ -997,7 +1032,25 @@ fn paint(hwnd: HWND) {
 
     cleanup_fonts(font_title, font_big, font_body, font_bold, font_small);
     unsafe {
-        ReleaseDC(hwnd, hdc);
+        if !mem_dc.is_null() && !bitmap.is_null() {
+            BitBlt(
+                win_dc,
+                0,
+                0,
+                client.right,
+                client.bottom,
+                mem_dc,
+                0,
+                0,
+                SRCCOPY,
+            );
+            if !previous.is_null() {
+                SelectObject(mem_dc, previous);
+            }
+            DeleteObject(bitmap);
+            DeleteDC(mem_dc);
+        }
+        ReleaseDC(hwnd, win_dc);
         ValidateRect(hwnd, null_mut());
     }
 }
@@ -1393,7 +1446,8 @@ fn on_mouse_move(hwnd: HWND, x: i32, y: i32) {
         let mut ui = lock_ui();
         let next = if inside { Some(POINT { x, y }) } else { None };
         let same = match (ui.hover, next) {
-            (Some(a), Some(b)) => a.x == b.x && a.y == b.y,
+            // 同一格（4px）内的抖动不会改变准线落在哪个采样点，没必要重绘。
+            (Some(a), Some(b)) => a.x / 4 == b.x / 4 && a.y / 4 == b.y / 4,
             (None, None) => true,
             _ => false,
         };
