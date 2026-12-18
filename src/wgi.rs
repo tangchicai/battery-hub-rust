@@ -5,11 +5,13 @@ use std::ffi::c_void;
 use std::ptr::null_mut;
 use std::sync::OnceLock;
 
+use crate::win::{load_dll, load_proc, wide, GUID};
+
 type HRESULT = i32;
 type HSTRING = *mut c_void;
-type HANDLE = *mut c_void;
 
 const RO_INIT_MULTITHREADED: u32 = 1;
+const RPC_E_CHANGED_MODE: HRESULT = 0x8001_0106u32 as i32;
 
 type RoInitializeFn = unsafe extern "system" fn(u32) -> HRESULT;
 type RoUninitializeFn = unsafe extern "system" fn();
@@ -26,32 +28,18 @@ struct Api {
     windows_delete_string: WindowsDeleteStringFn,
 }
 
-#[link(name = "kernel32")]
-extern "system" {
-    fn LoadLibraryW(name: *const u16) -> HANDLE;
-    fn GetProcAddress(module: HANDLE, name: *const u8) -> *mut c_void;
-}
-
-fn wide(value: &str) -> Vec<u16> {
-    value.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-fn proc(module: HANDLE, name: &[u8]) -> *mut c_void {
-    unsafe { GetProcAddress(module, name.as_ptr()) }
-}
-
 fn api() -> Option<&'static Api> {
     static API: OnceLock<Option<Api>> = OnceLock::new();
     API.get_or_init(|| unsafe {
-        let module = LoadLibraryW(wide("combase.dll").as_ptr());
+        let module = load_dll("combase.dll");
         if module.is_null() {
             return None;
         }
-        let ro_initialize = proc(module, b"RoInitialize\0");
-        let ro_uninitialize = proc(module, b"RoUninitialize\0");
-        let ro_get_activation_factory = proc(module, b"RoGetActivationFactory\0");
-        let windows_create_string = proc(module, b"WindowsCreateString\0");
-        let windows_delete_string = proc(module, b"WindowsDeleteString\0");
+        let ro_initialize = load_proc(module, b"RoInitialize\0");
+        let ro_uninitialize = load_proc(module, b"RoUninitialize\0");
+        let ro_get_activation_factory = load_proc(module, b"RoGetActivationFactory\0");
+        let windows_create_string = load_proc(module, b"WindowsCreateString\0");
+        let windows_delete_string = load_proc(module, b"WindowsDeleteString\0");
         if [
             ro_initialize,
             ro_uninitialize,
@@ -73,15 +61,6 @@ fn api() -> Option<&'static Api> {
         })
     })
     .as_ref()
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct GUID {
-    data1: u32,
-    data2: u16,
-    data3: u16,
-    data4: [u8; 8],
 }
 
 const IID_IGAMEPAD_STATICS: GUID = GUID {
@@ -170,11 +149,7 @@ unsafe fn read_reference(reference: *mut c_void) -> Option<i32> {
     let mut value = 0i32;
     let hr = reference_value(reference, &mut value);
     release(reference);
-    if hr >= 0 {
-        Some(value)
-    } else {
-        None
-    }
+    if hr >= 0 { Some(value) } else { None }
 }
 
 fn percent(remaining: i32, full: i32) -> Option<u8> {
@@ -190,11 +165,17 @@ pub fn battery() -> Option<u8> {
     let api = api()?;
     unsafe {
         let hr = (api.ro_initialize)(RO_INIT_MULTITHREADED);
-        if hr < 0 {
+        let need_uninit = if hr >= 0 {
+            true
+        } else if hr == RPC_E_CHANGED_MODE {
+            false
+        } else {
             return None;
-        }
+        };
         let result = battery_inner(api);
-        (api.ro_uninitialize)();
+        if need_uninit {
+            (api.ro_uninitialize)();
+        }
         result
     }
 }
@@ -215,15 +196,13 @@ unsafe fn battery_inner(api: &Api) -> Option<u8> {
 
     let mut vector: *mut c_void = null_mut();
     let hr = get_gamepads(factory, &mut vector);
+    release(factory);
     if hr < 0 || vector.is_null() {
-        release(factory);
         return None;
     }
-    release(factory);
 
     let mut size = 0u32;
-    let hr = vector_size(vector, &mut size);
-    if hr < 0 {
+    if vector_size(vector, &mut size) < 0 {
         release(vector);
         return None;
     }
@@ -260,7 +239,9 @@ unsafe fn battery_inner(api: &Api) -> Option<u8> {
         release(report);
 
         if full_hr >= 0 && remaining_hr >= 0 {
-            if let (Some(full), Some(remaining)) = (read_reference(full_ref), read_reference(remaining_ref)) {
+            if let (Some(full), Some(remaining)) =
+                (read_reference(full_ref), read_reference(remaining_ref))
+            {
                 if let Some(value) = percent(remaining, full) {
                     answer = Some(value);
                     break;

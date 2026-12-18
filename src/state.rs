@@ -21,7 +21,9 @@ fn source_rank(source: Source) -> u8 {
     match source {
         Source::Bluetooth => 0,
         Source::Atk => 1,
-        Source::Xbox => 2,
+        Source::Logitech => 2,
+        Source::Qmk => 3,
+        Source::Xbox => 4,
     }
 }
 
@@ -53,6 +55,8 @@ pub fn set_devices(mut devices: Vec<Device>) {
             let mut stale = old.clone();
             stale.connected = false;
             devices.push(stale);
+        } else {
+            misses.remove(&old.id);
         }
     }
     for id in &scanned {
@@ -110,11 +114,15 @@ mod tests {
             device("no-reading-atk", false, false, Source::Atk),
             device("online-atk", true, true, Source::Atk),
             device("online-bt", true, true, Source::Bluetooth),
+            device("online-logi", true, true, Source::Logitech),
+            device("online-qmk", true, true, Source::Qmk),
         ];
         devices.sort_by(compare_devices);
         assert_eq!(devices[0].id, "online-bt");
         assert_eq!(devices[1].id, "online-atk");
-        assert_eq!(devices[2].id, "offline-bt");
-        assert_eq!(devices[3].id, "no-reading-atk");
+        assert_eq!(devices[2].id, "online-logi");
+        assert_eq!(devices[3].id, "online-qmk");
+        assert_eq!(devices[4].id, "offline-bt");
+        assert_eq!(devices[5].id, "no-reading-atk");
     }
 }

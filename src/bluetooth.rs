@@ -1,10 +1,10 @@
 // 读取 Windows 已配对蓝牙设备的电池属性，不经过 VIA / HID 协议。
 // 数据来源：SetupAPI 设备属性 DEVPKEY_Bluetooth_Battery。
 use std::collections::HashSet;
-use std::ffi::c_void;
 use std::sync::OnceLock;
 
 use crate::device::{Device, Source};
+use crate::win::{load_dll, load_proc, parse_multi_sz, wide, GUID};
 
 type CONFIGRET = u32;
 type DEVNODE = u32;
@@ -20,12 +20,6 @@ const CM_GETIDLIST_FILTER_PRESENT: u32 = 0x0000_0100;
 const CM_GETIDLIST_FILTER_CLASS: u32 = 0x0000_0200;
 const BATTERY_PROPERTY_SIZE: usize = 512;
 
-#[link(name = "kernel32")]
-extern "system" {
-    fn LoadLibraryW(name: *const u16) -> *mut c_void;
-    fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
-}
-
 struct CfgApi {
     list_size: CMGetDeviceIDListSizeW,
     list: CMGetDeviceIDListW,
@@ -36,14 +30,14 @@ struct CfgApi {
 fn cfg_api() -> Option<&'static CfgApi> {
     static API: OnceLock<Option<CfgApi>> = OnceLock::new();
     API.get_or_init(|| unsafe {
-        let module = LoadLibraryW(wide("cfgmgr32.dll").as_ptr());
+        let module = load_dll("cfgmgr32.dll");
         if module.is_null() {
             return None;
         }
-        let list_size = GetProcAddress(module, b"CM_Get_Device_ID_List_SizeW\0".as_ptr());
-        let list = GetProcAddress(module, b"CM_Get_Device_ID_ListW\0".as_ptr());
-        let locate = GetProcAddress(module, b"CM_Locate_DevNodeW\0".as_ptr());
-        let property = GetProcAddress(module, b"CM_Get_DevNode_PropertyW\0".as_ptr());
+        let list_size = load_proc(module, b"CM_Get_Device_ID_List_SizeW\0");
+        let list = load_proc(module, b"CM_Get_Device_ID_ListW\0");
+        let locate = load_proc(module, b"CM_Locate_DevNodeW\0");
+        let property = load_proc(module, b"CM_Get_DevNode_PropertyW\0");
         if list_size.is_null() || list.is_null() || locate.is_null() || property.is_null() {
             return None;
         }
@@ -55,15 +49,6 @@ fn cfg_api() -> Option<&'static CfgApi> {
         })
     })
     .as_ref()
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct GUID {
-    data1: u32,
-    data2: u16,
-    data3: u16,
-    data4: [u8; 8],
 }
 
 #[repr(C)]
@@ -93,9 +78,6 @@ const NAME_KEY: DEVPROPKEY = DEVPROPKEY {
 };
 
 // System.Devices.Connected（PKEY_Devices_Connected，Boolean）。
-// 旧实现用的 {83DA6326-...},15 是设备节点 IsPresent 一族的属性，而扫描已按
-// PRESENT 过滤，该值几乎恒为 true，反映不了蓝牙实际连接状态。
-// 定义见：https://learn.microsoft.com/en-us/windows/win32/properties/props-system-devices-connected
 const CONNECTED_KEY: DEVPROPKEY = DEVPROPKEY {
     fmtid: GUID {
         data1: 0x78c3_4fc8,
@@ -106,35 +88,15 @@ const CONNECTED_KEY: DEVPROPKEY = DEVPROPKEY {
     pid: 55,
 };
 
-fn wide(value: &str) -> Vec<u16> {
-    value.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-fn parse_multi_sz(buffer: &[u16]) -> Vec<String> {
-    let mut result = Vec::new();
-    let mut start = 0usize;
-    for (index, unit) in buffer.iter().enumerate() {
-        if *unit != 0 {
-            continue;
-        }
-        if index > start {
-            result.push(String::from_utf16_lossy(&buffer[start..index]));
-        }
-        start = index + 1;
-    }
-    result
-}
-
-fn read_property(api: &CfgApi, node: DEVNODE, key: &DEVPROPKEY) -> Option<Vec<u8>> {
+fn read_property(api: &CfgApi, node: DEVNODE, key: &DEVPROPKEY, buf: &mut [u8]) -> Option<usize> {
     let mut property_type = 0u32;
-    let mut size = BATTERY_PROPERTY_SIZE as u32;
-    let mut buffer = vec![0u8; BATTERY_PROPERTY_SIZE];
+    let mut size = buf.len() as u32;
     let result = unsafe {
         (api.property)(
             node,
             key,
             &mut property_type,
-            buffer.as_mut_ptr(),
+            buf.as_mut_ptr(),
             &mut size,
             0,
         )
@@ -142,8 +104,7 @@ fn read_property(api: &CfgApi, node: DEVNODE, key: &DEVPROPKEY) -> Option<Vec<u8
     if result != CR_SUCCESS || size == 0 {
         return None;
     }
-    buffer.truncate(size as usize);
-    Some(buffer)
+    Some((size as usize).min(buf.len()))
 }
 
 fn utf16_string(bytes: &[u8]) -> String {
@@ -177,6 +138,7 @@ pub fn scan() -> Vec<Device> {
         return Vec::new();
     }
 
+    let mut prop_buf = [0u8; BATTERY_PROPERTY_SIZE];
     let mut seen = HashSet::new();
     let mut devices = Vec::new();
     for id in parse_multi_sz(&buffer) {
@@ -189,24 +151,21 @@ pub fn scan() -> Vec<Device> {
             continue;
         }
 
-        let Some(battery) = read_property(api, node, &BATTERY_KEY) else {
+        let Some(len) = read_property(api, node, &BATTERY_KEY, &mut prop_buf) else {
             continue;
         };
-        let Some(capacity) = battery.first().copied() else {
-            continue;
-        };
-        if capacity > 100 {
+        let capacity = prop_buf[0];
+        if len == 0 || capacity > 100 {
             continue;
         }
 
-        let name = read_property(api, node, &NAME_KEY)
-            .map(|value| utf16_string(&value))
+        let name = read_property(api, node, &NAME_KEY, &mut prop_buf)
+            .map(|len| utf16_string(&prop_buf[..len]))
             .filter(|value| !value.trim().is_empty())
             .unwrap_or_else(|| "蓝牙设备".to_string());
         // 属性缺失时视为在线，交由两轮 miss 机制兜底标记离线。
-        let connected = read_property(api, node, &CONNECTED_KEY)
-            .and_then(|value| value.first().copied())
-            .map(|value| value != 0)
+        let connected = read_property(api, node, &CONNECTED_KEY, &mut prop_buf)
+            .map(|_| prop_buf[0] != 0)
             .unwrap_or(true);
 
         devices.push(Device {
@@ -223,7 +182,8 @@ pub fn scan() -> Vec<Device> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_multi_sz, utf16_string};
+    use super::utf16_string;
+    use crate::win::parse_multi_sz;
 
     #[test]
     fn parses_multi_sz() {

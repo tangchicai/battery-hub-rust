@@ -1,12 +1,14 @@
-// 原生 Win32 电量面板：设备列表 + 7/30 天曲线，不引入 GUI 框架。
+// 原生 Win32 电量面板：设备列表 + 7/30 天曲线，自适应暗黑模式 + HiDPI，零第三方依赖。
 use std::ffi::c_void;
-use std::ptr::null_mut;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::mem::{size_of, zeroed};
+use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Mutex;
 
 use crate::device::{Device, Source};
 use crate::history::Sample;
 use crate::state;
+use crate::win::{self, wide};
 
 type HWND = *mut c_void;
 type HINSTANCE = *mut c_void;
@@ -21,7 +23,7 @@ type LPARAM = isize;
 type LRESULT = isize;
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct RECT {
     left: i32,
     top: i32,
@@ -40,6 +42,16 @@ struct POINT {
 struct SIZE {
     cx: i32,
     cy: i32,
+}
+
+#[repr(C)]
+struct PAINTSTRUCT {
+    hdc: HDC,
+    f_erase: i32,
+    rc_paint: RECT,
+    f_restore: i32,
+    f_inc_update: i32,
+    rgb_reserved: [u8; 32],
 }
 
 #[repr(C)]
@@ -109,12 +121,12 @@ extern "system" {
         instance: HINSTANCE,
         param: *mut c_void,
     ) -> HWND;
+    fn DestroyWindow(hwnd: HWND) -> i32;
     fn DefWindowProcW(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT;
     fn GetClientRect(hwnd: HWND, rect: *mut RECT) -> i32;
-    fn GetDC(hwnd: HWND) -> HDC;
-    fn ReleaseDC(hwnd: HWND, hdc: HDC) -> i32;
+    fn BeginPaint(hwnd: HWND, ps: *mut PAINTSTRUCT) -> HDC;
+    fn EndPaint(hwnd: HWND, ps: *const PAINTSTRUCT) -> i32;
     fn InvalidateRect(hwnd: HWND, rect: *const RECT, erase: i32) -> i32;
-    fn ValidateRect(hwnd: HWND, rect: *const RECT) -> i32;
     fn ShowWindow(hwnd: HWND, command: i32) -> i32;
     fn IsIconic(hwnd: HWND) -> i32;
     fn SetForegroundWindow(hwnd: HWND) -> i32;
@@ -122,6 +134,16 @@ extern "system" {
     fn ReleaseCapture() -> i32;
     fn ScreenToClient(hwnd: HWND, point: *mut POINT) -> i32;
     fn TrackMouseEvent(event: *mut TRACKMOUSEEVENT) -> i32;
+    fn LoadCursorW(instance: HINSTANCE, cursor_name: *const u16) -> HGDIOBJ;
+    fn SetWindowPos(
+        hwnd: HWND,
+        insert_after: HWND,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        flags: u32,
+    ) -> i32;
 }
 
 #[link(name = "kernel32")]
@@ -136,7 +158,6 @@ extern "system" {
 
 #[link(name = "gdi32")]
 extern "system" {
-    fn CreateSolidBrush(color: u32) -> HBRUSH;
     fn CreatePen(style: i32, width: i32, color: u32) -> HPEN;
     fn DeleteObject(object: HGDIOBJ) -> i32;
     fn FillRect(hdc: HDC, rect: *const RECT, brush: HBRUSH) -> i32;
@@ -144,6 +165,8 @@ extern "system" {
         -> i32;
     fn SetBkMode(hdc: HDC, mode: i32) -> i32;
     fn SetTextColor(hdc: HDC, color: u32) -> u32;
+    fn SetDCBrushColor(hdc: HDC, color: u32) -> u32;
+    fn SetDCPenColor(hdc: HDC, color: u32) -> u32;
     fn TextOutW(hdc: HDC, x: i32, y: i32, text: *const u16, length: i32) -> i32;
     fn CreateFontW(
         height: i32,
@@ -187,25 +210,30 @@ extern "system" {
 const SRCCOPY: u32 = 0x00CC_0020;
 
 const WM_DESTROY: u32 = 0x0002;
-const WM_CLOSE: u32 = 0x0010;
+const WM_SIZE: u32 = 0x0005;
 const WM_PAINT: u32 = 0x000F;
+const WM_CLOSE: u32 = 0x0010;
 const WM_ERASEBKGND: u32 = 0x0014;
+const WM_SETTINGCHANGE: u32 = 0x001A;
 const WM_GETMINMAXINFO: u32 = 0x0024;
+const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_LBUTTONDOWN: u32 = 0x0201;
 const WM_LBUTTONUP: u32 = 0x0202;
 const WM_LBUTTONDBLCLK: u32 = 0x0203;
-const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_MOUSEWHEEL: u32 = 0x020A;
 const WM_CAPTURECHANGED: u32 = 0x0215;
 const WM_MOUSELEAVE: u32 = 0x02A3;
-const WM_SIZE: u32 = 0x0005;
+const WM_DPICHANGED: u32 = 0x02E0;
 
 const CS_DBLCLKS: u32 = 0x0008;
+const IDC_ARROW: usize = 32512;
 const TME_LEAVE: u32 = 0x0000_0002;
 const WHEEL_DELTA: i32 = 120;
 const SW_HIDE: i32 = 0;
 const SW_SHOW: i32 = 5;
 const SW_RESTORE: i32 = 9;
+const SWP_NOZORDER: u32 = 0x0004;
+const SWP_NOACTIVATE: u32 = 0x0010;
 const WS_CAPTION: u32 = 0x00C0_0000;
 const WS_SYSMENU: u32 = 0x0008_0000;
 const WS_MINIMIZEBOX: u32 = 0x0002_0000;
@@ -214,6 +242,8 @@ const WS_THICKFRAME: u32 = 0x0004_0000;
 const PANEL_MIN_WIDTH: i32 = 780;
 const PANEL_MIN_HEIGHT: i32 = 460;
 const NULL_PEN: i32 = 8;
+const DC_BRUSH: i32 = 18;
+const DC_PEN: i32 = 19;
 const TRANSPARENT: i32 = 1;
 const FW_NORMAL: i32 = 400;
 const FW_BOLD: i32 = 700;
@@ -225,16 +255,142 @@ const FF_DONTCARE: u32 = 0;
 const SECONDS_PER_DAY: u64 = 24 * 60 * 60;
 const MIN_VIEW_SPAN: u64 = 600;
 
-const COLOR_BG: u32 = rgb(248, 246, 245);
-const COLOR_CARD: u32 = rgb(255, 255, 255);
-const COLOR_TEXT: u32 = rgb(32, 36, 41);
-const COLOR_MUTED: u32 = rgb(112, 120, 130);
-const COLOR_GRID: u32 = rgb(227, 231, 236);
-const COLOR_AXIS: u32 = rgb(202, 209, 217);
-const COLOR_ACCENT: u32 = rgb(237, 123, 47);
-const COLOR_SELECTED: u32 = rgb(253, 240, 229);
+const fn rgb(red: u32, green: u32, blue: u32) -> u32 {
+    red | (green << 8) | (blue << 16)
+}
+
+#[derive(Clone, Copy)]
+struct Palette {
+    bg: u32,
+    card: u32,
+    plot_bg: u32,
+    tab_inactive: u32,
+    text: u32,
+    muted: u32,
+    grid: u32,
+    axis: u32,
+    accent: u32,
+    accent_text: u32,
+    selected: u32,
+    tooltip_bg: u32,
+    tooltip_text: u32,
+    source_bt: u32,
+    source_atk: u32,
+    source_logi: u32,
+    source_qmk: u32,
+    source_xbox: u32,
+}
+
+const LIGHT: Palette = Palette {
+    bg: rgb(248, 246, 245),
+    card: rgb(255, 255, 255),
+    plot_bg: rgb(251, 252, 253),
+    tab_inactive: rgb(243, 244, 246),
+    text: rgb(32, 36, 41),
+    muted: rgb(112, 120, 130),
+    grid: rgb(227, 231, 236),
+    axis: rgb(202, 209, 217),
+    accent: rgb(237, 123, 47),
+    accent_text: rgb(255, 255, 255),
+    selected: rgb(253, 240, 229),
+    tooltip_bg: rgb(32, 36, 41),
+    tooltip_text: rgb(255, 255, 255),
+    source_bt: rgb(47, 128, 237),
+    source_atk: rgb(242, 153, 74),
+    source_logi: rgb(0, 168, 204),
+    source_qmk: rgb(138, 92, 246),
+    source_xbox: rgb(39, 174, 96),
+};
+
+const DARK: Palette = Palette {
+    bg: rgb(24, 25, 28),
+    card: rgb(34, 36, 41),
+    plot_bg: rgb(28, 30, 35),
+    tab_inactive: rgb(46, 49, 56),
+    text: rgb(238, 240, 244),
+    muted: rgb(154, 162, 174),
+    grid: rgb(50, 54, 62),
+    axis: rgb(82, 88, 100),
+    accent: rgb(242, 138, 64),
+    accent_text: rgb(255, 255, 255),
+    selected: rgb(56, 44, 36),
+    tooltip_bg: rgb(54, 58, 68),
+    tooltip_text: rgb(246, 248, 250),
+    source_bt: rgb(92, 160, 255),
+    source_atk: rgb(247, 168, 92),
+    source_logi: rgb(56, 205, 235),
+    source_qmk: rgb(172, 136, 255),
+    source_xbox: rgb(74, 210, 132),
+};
+
+impl Palette {
+    fn source_color(&self, source: Source) -> u32 {
+        match source {
+            Source::Bluetooth => self.source_bt,
+            Source::Atk => self.source_atk,
+            Source::Logitech => self.source_logi,
+            Source::Qmk => self.source_qmk,
+            Source::Xbox => self.source_xbox,
+        }
+    }
+}
+
+struct FontCache {
+    dpi: i32,
+    title: isize,
+    big: isize,
+    body: isize,
+    bold: isize,
+    small: isize,
+}
+
+impl FontCache {
+    fn create(dpi: i32) -> Self {
+        let face = wide("Microsoft YaHei");
+        let make = |size: i32, weight: i32| -> isize {
+            unsafe {
+                CreateFontW(
+                    -scale(size, dpi),
+                    0,
+                    0,
+                    0,
+                    weight,
+                    0,
+                    0,
+                    0,
+                    DEFAULT_CHARSET,
+                    0,
+                    0,
+                    CLEARTYPE_QUALITY,
+                    DEFAULT_PITCH | FF_DONTCARE,
+                    face.as_ptr(),
+                ) as isize
+            }
+        };
+        Self {
+            dpi,
+            title: make(26, FW_BOLD),
+            big: make(38, FW_BOLD),
+            body: make(15, FW_NORMAL),
+            bold: make(15, FW_BOLD),
+            small: make(12, FW_NORMAL),
+        }
+    }
+
+    fn delete(self) {
+        unsafe {
+            for handle in [self.title, self.big, self.body, self.bold, self.small] {
+                if handle != 0 {
+                    DeleteObject(handle as HGDIOBJ);
+                }
+            }
+        }
+    }
+}
 
 static PANEL: AtomicIsize = AtomicIsize::new(0);
+static DARK_MODE: AtomicBool = AtomicBool::new(false);
+static FONTS: Mutex<Option<FontCache>> = Mutex::new(None);
 static UI: Mutex<UiState> = Mutex::new(UiState {
     selected: None,
     range_days: 7,
@@ -249,7 +405,7 @@ static UI: Mutex<UiState> = Mutex::new(UiState {
 enum ViewMode {
     /// 默认视图：数据只占一小段时自动贴合数据，否则显示整个区间。
     Auto,
-    /// 明确的整个区间视图（双击复位后进入）。
+    /// 明确的整个区间视图。
     Full,
     /// 用户缩放/平移后的视图，保存可见时长和右边缘距现在的秒数。
     Custom { span: u64, offset: u64 },
@@ -265,13 +421,10 @@ struct UiState {
     tracking_leave: bool,
 }
 
-fn wide(value: &str) -> Vec<u16> {
-    value.encode_utf16().chain(std::iter::once(0)).collect()
+fn scale(px: i32, dpi: i32) -> i32 {
+    (px * dpi + 48) / 96
 }
 
-const fn rgb(red: u32, green: u32, blue: u32) -> u32 {
-    red | (green << 8) | (blue << 16)
-}
 fn panel_hwnd() -> HWND {
     PANEL.load(Ordering::SeqCst) as HWND
 }
@@ -280,10 +433,47 @@ fn lock_ui() -> std::sync::MutexGuard<'static, UiState> {
     UI.lock().unwrap_or_else(|error| error.into_inner())
 }
 
+fn current_palette() -> &'static Palette {
+    if DARK_MODE.load(Ordering::Relaxed) {
+        &DARK
+    } else {
+        &LIGHT
+    }
+}
+
+fn ensure_fonts(dpi: i32) -> (HFONT, HFONT, HFONT, HFONT, HFONT) {
+    let mut cache = FONTS.lock().unwrap_or_else(|e| e.into_inner());
+    let needs_rebuild = cache.as_ref().map_or(true, |f| f.dpi != dpi);
+    if needs_rebuild {
+        if let Some(old) = cache.take() {
+            old.delete();
+        }
+        *cache = Some(FontCache::create(dpi));
+    }
+    let f = cache.as_ref().unwrap();
+    (
+        f.title as HFONT,
+        f.big as HFONT,
+        f.body as HFONT,
+        f.bold as HFONT,
+        f.small as HFONT,
+    )
+}
+
+fn clear_fonts() {
+    let mut cache = FONTS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(old) = cache.take() {
+        old.delete();
+    }
+}
+
 pub fn create(instance: HINSTANCE) {
     if !panel_hwnd().is_null() {
         return;
     }
+    let dark = win::is_dark_mode();
+    DARK_MODE.store(dark, Ordering::Relaxed);
+
     let class_name = wide("BatteryHubRustPanel");
     let class = WNDCLASSW {
         // 需要 CS_DBLCLKS，双击曲线区域才会收到 WM_LBUTTONDBLCLK。
@@ -293,7 +483,7 @@ pub fn create(instance: HINSTANCE) {
         cb_wnd_extra: 0,
         h_instance: instance,
         h_icon: null_mut(),
-        h_cursor: null_mut(),
+        h_cursor: unsafe { LoadCursorW(null_mut(), IDC_ARROW as *const u16) },
         hbr_background: null_mut(),
         lpsz_menu_name: null_mut(),
         lpsz_class_name: class_name.as_ptr(),
@@ -314,8 +504,8 @@ pub fn create(instance: HINSTANCE) {
                 | WS_THICKFRAME,
             60,
             40,
-            780,
-            460,
+            PANEL_MIN_WIDTH,
+            PANEL_MIN_HEIGHT,
             null_mut(),
             null_mut(),
             instance,
@@ -324,6 +514,45 @@ pub fn create(instance: HINSTANCE) {
     };
     if !hwnd.is_null() {
         PANEL.store(hwnd as isize, Ordering::SeqCst);
+        let dpi = win::window_dpi(hwnd);
+        if dpi > 96 {
+            unsafe {
+                SetWindowPos(
+                    hwnd,
+                    null_mut(),
+                    0,
+                    0,
+                    scale(PANEL_MIN_WIDTH, dpi),
+                    scale(PANEL_MIN_HEIGHT, dpi),
+                    SWP_NOZORDER | SWP_NOACTIVATE | 0x0002, // SWP_NOMOVE
+                );
+            }
+        }
+        win::apply_window_theme(hwnd, dark);
+    }
+}
+
+pub fn destroy() {
+    let hwnd = PANEL.swap(0, Ordering::SeqCst) as HWND;
+    if !hwnd.is_null() {
+        unsafe {
+            DestroyWindow(hwnd);
+        }
+    }
+    clear_fonts();
+}
+
+pub fn refresh_theme() {
+    let dark = win::is_dark_mode();
+    let changed = DARK_MODE.swap(dark, Ordering::Relaxed) != dark;
+    let hwnd = panel_hwnd();
+    if !hwnd.is_null() {
+        win::apply_window_theme(hwnd, dark);
+        if changed {
+            unsafe {
+                InvalidateRect(hwnd, null_mut(), 0);
+            }
+        }
     }
 }
 
@@ -332,6 +561,7 @@ pub fn show() {
     if hwnd.is_null() {
         return;
     }
+    refresh_theme();
     unsafe {
         if IsIconic(hwnd) != 0 {
             ShowWindow(hwnd, SW_RESTORE);
@@ -354,75 +584,79 @@ pub fn invalidate() {
 
 #[derive(Clone, Copy)]
 struct Layout {
+    dpi: i32,
     sidebar: RECT,
     chart: RECT,
     plot: RECT,
     tab7: RECT,
     tab30: RECT,
     row_height: i32,
+    max_rows: usize,
 }
 
-fn layout(client: &RECT) -> Layout {
-    let width = client.right.max(700);
-    let height = client.bottom.max(420);
+fn layout(client: &RECT, dpi: i32) -> Layout {
+    let s = |v: i32| scale(v, dpi);
+    let width = client.right.max(s(700));
+    let height = client.bottom.max(s(420));
     let sidebar = RECT {
-        left: 16,
-        top: 88,
-        right: 226,
-        bottom: height - 16,
+        left: s(16),
+        top: s(88),
+        right: s(226),
+        bottom: height - s(16),
     };
     let chart = RECT {
-        left: 242,
-        top: 88,
-        right: width - 16,
-        bottom: height - 16,
+        left: s(242),
+        top: s(88),
+        right: width - s(16),
+        bottom: height - s(16),
     };
     let tab30 = RECT {
-        left: chart.right - 78,
-        top: chart.top + 18,
-        right: chart.right - 18,
-        bottom: chart.top + 48,
+        left: chart.right - s(78),
+        top: chart.top + s(18),
+        right: chart.right - s(18),
+        bottom: chart.top + s(48),
     };
     let tab7 = RECT {
-        left: tab30.left - 68,
+        left: tab30.left - s(68),
         top: tab30.top,
-        right: tab30.left - 6,
+        right: tab30.left - s(6),
         bottom: tab30.bottom,
     };
     let plot = RECT {
-        left: chart.left + 42,
-        top: chart.top + 108,
-        right: chart.right - 22,
-        bottom: chart.bottom - 80,
+        left: chart.left + s(42),
+        top: chart.top + s(108),
+        right: chart.right - s(22),
+        bottom: chart.bottom - s(80),
     };
+    let row_height = s(52).max(1);
+    let max_rows = ((sidebar.bottom - sidebar.top) / row_height).max(1) as usize;
     Layout {
+        dpi,
         sidebar,
         chart,
         plot,
         tab7,
         tab30,
-        row_height: 52,
+        row_height,
+        max_rows,
     }
 }
 
+/// 零 GDI 对象分配填充矩形（使用 DC_BRUSH）。
 fn fill_rect(hdc: HDC, rect: &RECT, color: u32) {
-    let brush = unsafe { CreateSolidBrush(color) };
-    if !brush.is_null() {
-        unsafe {
-            FillRect(hdc, rect, brush);
-            DeleteObject(brush);
-        }
+    unsafe {
+        let brush = GetStockObject(DC_BRUSH);
+        SetDCBrushColor(hdc, color);
+        FillRect(hdc, rect, brush);
     }
 }
 
+/// 零 GDI 对象分配圆角矩形（使用 DC_BRUSH + NULL_PEN）。
 fn round_rect(hdc: HDC, rect: &RECT, color: u32, radius: i32) {
-    let brush = unsafe { CreateSolidBrush(color) };
-    if brush.is_null() {
-        return;
-    }
     unsafe {
-        let old_brush = SelectObject(hdc, brush);
+        let old_brush = SelectObject(hdc, GetStockObject(DC_BRUSH));
         let old_pen = SelectObject(hdc, GetStockObject(NULL_PEN));
+        SetDCBrushColor(hdc, color);
         RoundRect(
             hdc,
             rect.left,
@@ -434,29 +668,24 @@ fn round_rect(hdc: HDC, rect: &RECT, color: u32, radius: i32) {
         );
         SelectObject(hdc, old_brush);
         SelectObject(hdc, old_pen);
-        DeleteObject(brush);
     }
 }
 
-fn line(hdc: HDC, x1: i32, y1: i32, x2: i32, y2: i32, color: u32, width: i32) {
-    let pen = unsafe { CreatePen(0, width, color) };
-    if pen.is_null() {
-        return;
-    }
+fn line(hdc: HDC, x1: i32, y1: i32, x2: i32, y2: i32, color: u32) {
     unsafe {
-        let old = SelectObject(hdc, pen);
+        let old = SelectObject(hdc, GetStockObject(DC_PEN));
+        SetDCPenColor(hdc, color);
         MoveToEx(hdc, x1, y1, null_mut());
         LineTo(hdc, x2, y2);
         SelectObject(hdc, old);
-        DeleteObject(pen);
     }
 }
 
-fn polyline(hdc: HDC, points: &[POINT], color: u32) {
+fn polyline(hdc: HDC, points: &[POINT], color: u32, width: i32) {
     if points.len() < 2 {
         return;
     }
-    let pen = unsafe { CreatePen(0, 2, color) };
+    let pen = unsafe { CreatePen(0, width.max(1), color) };
     if pen.is_null() {
         return;
     }
@@ -468,67 +697,82 @@ fn polyline(hdc: HDC, points: &[POINT], color: u32) {
     }
 }
 
-fn dot(hdc: HDC, x: i32, y: i32, color: u32) {
-    let brush = unsafe { CreateSolidBrush(color) };
-    if brush.is_null() {
-        return;
-    }
+fn dot(hdc: HDC, x: i32, y: i32, r: i32, color: u32) {
     unsafe {
-        let old_brush = SelectObject(hdc, brush);
+        let old_brush = SelectObject(hdc, GetStockObject(DC_BRUSH));
         let old_pen = SelectObject(hdc, GetStockObject(NULL_PEN));
-        Ellipse(hdc, x - 3, y - 3, x + 3, y + 3);
+        SetDCBrushColor(hdc, color);
+        Ellipse(hdc, x - r, y - r, x + r, y + r);
         SelectObject(hdc, old_brush);
         SelectObject(hdc, old_pen);
-        DeleteObject(brush);
+    }
+}
+
+/// 优先在栈上编码 UTF-16，避免每帧几十次小 Vec 堆分配。
+fn with_utf16<R>(value: &str, f: impl FnOnce(&[u16]) -> R) -> R {
+    let mut stack = [0u16; 128];
+    let mut len = 0usize;
+    let mut overflow = false;
+    for unit in value.encode_utf16() {
+        if len < stack.len() {
+            stack[len] = unit;
+            len += 1;
+        } else {
+            overflow = true;
+            break;
+        }
+    }
+    if !overflow {
+        f(&stack[..len])
+    } else {
+        let heap: Vec<u16> = value.encode_utf16().collect();
+        f(&heap)
     }
 }
 
 fn text(hdc: HDC, font: HFONT, color: u32, x: i32, y: i32, value: &str) {
-    let data = wide(value);
-    unsafe {
+    with_utf16(value, |data| unsafe {
         let old = SelectObject(hdc, font);
         SetTextColor(hdc, color);
         SetBkMode(hdc, TRANSPARENT);
-        TextOutW(hdc, x, y, data.as_ptr(), data.len() as i32 - 1);
+        TextOutW(hdc, x, y, data.as_ptr(), data.len() as i32);
         SelectObject(hdc, old);
-    }
+    });
 }
 
 fn text_width(hdc: HDC, font: HFONT, value: &str) -> i32 {
-    let data = wide(value);
-    let mut size = SIZE { cx: 0, cy: 0 };
-    unsafe {
-        let old = SelectObject(hdc, font);
-        GetTextExtentPoint32W(hdc, data.as_ptr(), data.len() as i32 - 1, &mut size);
-        SelectObject(hdc, old);
-    }
-    size.cx
+    with_utf16(value, |data| {
+        let mut size = SIZE { cx: 0, cy: 0 };
+        unsafe {
+            let old = SelectObject(hdc, font);
+            GetTextExtentPoint32W(hdc, data.as_ptr(), data.len() as i32, &mut size);
+            SelectObject(hdc, old);
+        }
+        size.cx
+    })
 }
 
 fn fit_text(hdc: HDC, font: HFONT, value: &str, max_width: i32) -> String {
     if text_width(hdc, font, value) <= max_width {
         return value.to_string();
     }
-    let mut result = String::new();
+    let mut buf = String::with_capacity(value.len() + 3);
+    let mut accepted_len = 0usize;
     for ch in value.chars() {
-        let mut candidate = result.clone();
-        candidate.push(ch);
-        candidate.push('…');
-        if text_width(hdc, font, &candidate) > max_width {
-            break;
+        buf.truncate(accepted_len);
+        buf.push(ch);
+        let next_len = buf.len();
+        buf.push('…');
+        if text_width(hdc, font, &buf) > max_width {
+            buf.truncate(accepted_len);
+            buf.push('…');
+            return buf;
         }
-        result.push(ch);
+        accepted_len = next_len;
     }
-    result.push('…');
-    result
-}
-
-fn source_color(source: Source) -> u32 {
-    match source {
-        Source::Bluetooth => rgb(47, 128, 237),
-        Source::Atk => rgb(242, 153, 74),
-        Source::Xbox => rgb(39, 174, 96),
-    }
+    buf.truncate(accepted_len);
+    buf.push('…');
+    buf
 }
 
 fn selected_device(devices: &[Device]) -> Option<String> {
@@ -605,7 +849,7 @@ fn local_time(ts: u64) -> Option<SYSTEMTIME> {
         if FileTimeToSystemTime(&file_time, &mut utc) == 0 {
             return None;
         }
-        if SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) == 0 {
+        if SystemTimeToTzSpecificLocalTime(null(), &utc, &mut local) == 0 {
             return None;
         }
     }
@@ -685,31 +929,22 @@ fn build_ticks(start: u64, end: u64, max_ticks: usize) -> Vec<(u64, String)> {
 }
 
 fn paint(hwnd: HWND) {
-    let mut client = RECT {
-        left: 0,
-        top: 0,
-        right: 0,
-        bottom: 0,
-    };
+    let mut ps: PAINTSTRUCT = unsafe { zeroed() };
+    let win_dc = unsafe { BeginPaint(hwnd, &mut ps) };
+    if win_dc.is_null() {
+        return;
+    }
+
+    let mut client = RECT::default();
     unsafe {
         GetClientRect(hwnd, &mut client);
     }
     if client.right <= 0 || client.bottom <= 0 {
-        unsafe {
-            ValidateRect(hwnd, null_mut());
-        }
-        return;
-    }
-    let win_dc = unsafe { GetDC(hwnd) };
-    if win_dc.is_null() {
-        unsafe {
-            ValidateRect(hwnd, null_mut());
-        }
+        unsafe { EndPaint(hwnd, &ps) };
         return;
     }
 
-    // 双缓冲：整屏先画在内存位图上，最后一次 BitBlt 送到窗口。
-    // 没有这一层时，鼠标每次移动触发的重绘会先露出背景再画内容，看起来就是一直闪。
+    // 双缓冲：整屏先画在内存位图上，最后一次 BitBlt 送到窗口，避免闪烁。
     let mem_dc = unsafe { CreateCompatibleDC(win_dc) };
     let bitmap = if mem_dc.is_null() {
         null_mut()
@@ -727,310 +962,9 @@ fn paint(hwnd: HWND) {
         mem_dc
     };
 
-    let font_title = unsafe {
-        CreateFontW(
-            -26,
-            0,
-            0,
-            0,
-            FW_BOLD,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET,
-            0,
-            0,
-            CLEARTYPE_QUALITY,
-            DEFAULT_PITCH | FF_DONTCARE,
-            wide("Microsoft YaHei").as_ptr(),
-        )
-    };
-    let font_big = unsafe {
-        CreateFontW(
-            -38,
-            0,
-            0,
-            0,
-            FW_BOLD,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET,
-            0,
-            0,
-            CLEARTYPE_QUALITY,
-            DEFAULT_PITCH | FF_DONTCARE,
-            wide("Microsoft YaHei").as_ptr(),
-        )
-    };
-    let font_body = unsafe {
-        CreateFontW(
-            -15,
-            0,
-            0,
-            0,
-            FW_NORMAL,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET,
-            0,
-            0,
-            CLEARTYPE_QUALITY,
-            DEFAULT_PITCH | FF_DONTCARE,
-            wide("Microsoft YaHei").as_ptr(),
-        )
-    };
-    let font_bold = unsafe {
-        CreateFontW(
-            -15,
-            0,
-            0,
-            0,
-            FW_BOLD,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET,
-            0,
-            0,
-            CLEARTYPE_QUALITY,
-            DEFAULT_PITCH | FF_DONTCARE,
-            wide("Microsoft YaHei").as_ptr(),
-        )
-    };
-    let font_small = unsafe {
-        CreateFontW(
-            -12,
-            0,
-            0,
-            0,
-            FW_NORMAL,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET,
-            0,
-            0,
-            CLEARTYPE_QUALITY,
-            DEFAULT_PITCH | FF_DONTCARE,
-            wide("Microsoft YaHei").as_ptr(),
-        )
-    };
+    let dpi = win::window_dpi(hwnd);
+    paint_content(hdc, &client, dpi);
 
-    fill_rect(hdc, &client, COLOR_BG);
-    let layout = layout(&client);
-    let devices = state::devices();
-    let selected = selected_device(&devices);
-    let range_days = selected_range();
-
-    text(hdc, font_title, COLOR_TEXT, 20, 10, "Battery Hub");
-    text(hdc, font_body, COLOR_MUTED, 20, 42, "电量历史与趋势");
-    let status = "60 秒采样 · 30 天保留";
-    let status_width = text_width(hdc, font_small, status);
-    text(
-        hdc,
-        font_small,
-        COLOR_MUTED,
-        client.right - status_width - 20,
-        16,
-        status,
-    );
-
-    text(hdc, font_bold, COLOR_MUTED, 20, 68, "设备");
-    if devices.is_empty() {
-        text(hdc, font_body, COLOR_MUTED, 20, 98, "未发现设备");
-    } else {
-        for (index, device) in devices.iter().take(6).enumerate() {
-            let top = layout.sidebar.top + index as i32 * layout.row_height;
-            let row = RECT {
-                left: layout.sidebar.left,
-                top,
-                right: layout.sidebar.right,
-                bottom: top + layout.row_height - 8,
-            };
-            let is_selected = selected.as_deref() == Some(device.id.as_str());
-            round_rect(
-                hdc,
-                &row,
-                if is_selected { COLOR_SELECTED } else { COLOR_CARD },
-                10,
-            );
-            fill_rect(
-                hdc,
-                &RECT {
-                    left: row.left + 8,
-                    top: row.top + 12,
-                    right: row.left + 12,
-                    bottom: row.bottom - 12,
-                },
-                if device.connected {
-                    source_color(device.source)
-                } else {
-                    COLOR_GRID
-                },
-            );
-            let name_width = row.right - row.left - 78;
-            let name = fit_text(hdc, font_bold, &device.name, name_width);
-            text(
-                hdc,
-                font_bold,
-                if device.connected {
-                    COLOR_TEXT
-                } else {
-                    COLOR_MUTED
-                },
-                row.left + 22,
-                row.top + 7,
-                &name,
-            );
-            let percent = if device.has_reading {
-                format!("{}%", device.capacity)
-            } else {
-                "--".to_string()
-            };
-            let percent_width = text_width(hdc, font_bold, &percent);
-            text(
-                hdc,
-                font_bold,
-                if device.connected && device.has_reading {
-                    source_color(device.source)
-                } else {
-                    COLOR_MUTED
-                },
-                row.right - percent_width - 12,
-                row.top + 7,
-                &percent,
-            );
-            let detail = if !device.has_reading {
-                format!("{} · 待读取", device.source.label())
-            } else if !device.connected {
-                format!("{} · 离线", device.source.label())
-            } else {
-                device.source.label().to_string()
-            };
-            text(
-                hdc,
-                font_small,
-                COLOR_MUTED,
-                row.left + 22,
-                row.top + 27,
-                &detail,
-            );
-        }
-    }
-
-    round_rect(hdc, &layout.chart, COLOR_CARD, 14);
-
-    if let Some(selected_id) = selected {
-        let Some(device) = devices.iter().find(|device| device.id == selected_id) else {
-            cleanup_fonts(font_title, font_big, font_body, font_bold, font_small);
-            unsafe {
-                ReleaseDC(hwnd, hdc);
-                ValidateRect(hwnd, null_mut());
-            }
-            return;
-        };
-        let heading = fit_text(
-            hdc,
-            font_title,
-            &device.name,
-            (layout.tab7.left - (layout.chart.left + 24) - 12).max(100),
-        );
-        text(
-            hdc,
-            font_title,
-            COLOR_TEXT,
-            layout.chart.left + 24,
-            layout.chart.top + 18,
-            &heading,
-        );
-        let accent = if device.connected && device.has_reading {
-            source_color(device.source)
-        } else {
-            COLOR_MUTED
-        };
-        let percent = if device.has_reading {
-            format!("{}%", device.capacity)
-        } else {
-            "--".to_string()
-        };
-        let percent_width = text_width(hdc, font_big, &percent);
-        text(
-            hdc,
-            font_big,
-            accent,
-            layout.chart.left + 24,
-            layout.chart.top + 50,
-            &percent,
-        );
-        let detail = if !device.has_reading {
-            format!("{} · 待读取", device.source.label())
-        } else if !device.connected {
-            format!("{} · 离线", device.source.label())
-        } else {
-            device.source.label().to_string()
-        };
-        text(
-            hdc,
-            font_small,
-            accent,
-            layout.chart.left + 24 + percent_width + 14,
-            layout.chart.top + 72,
-            &detail,
-        );
-
-        draw_range_tab(
-            hdc,
-            &layout.tab7,
-            "近 7 天",
-            range_days == 7,
-            font_small,
-        );
-        draw_range_tab(
-            hdc,
-            &layout.tab30,
-            "近 30 天",
-            range_days == 30,
-            font_small,
-        );
-
-        let samples = state::samples(&selected_id);
-        let now = now_secs();
-        let (span, offset) = resolve_view(range_days, &samples, now);
-        let end = now.saturating_sub(offset);
-        let start = end.saturating_sub(span);
-        let hover = lock_ui().hover;
-        draw_chart(
-            hdc,
-            &layout,
-            device.source,
-            &samples,
-            (start, end),
-            hover,
-            font_small,
-            font_body,
-        );
-    } else {
-        text(
-            hdc,
-            font_title,
-            COLOR_TEXT,
-            layout.chart.left + 24,
-            layout.chart.top + 18,
-            "电量历史",
-        );
-        text(
-            hdc,
-            font_body,
-            COLOR_MUTED,
-            layout.chart.left + 24,
-            layout.chart.top + 62,
-            "接入设备后会自动记录，每 60 秒一个点",
-        );
-    }
-
-    cleanup_fonts(font_title, font_big, font_body, font_bold, font_small);
     unsafe {
         if !mem_dc.is_null() && !bitmap.is_null() {
             BitBlt(
@@ -1048,47 +982,257 @@ fn paint(hwnd: HWND) {
                 SelectObject(mem_dc, previous);
             }
             DeleteObject(bitmap);
+        }
+        if !mem_dc.is_null() {
             DeleteDC(mem_dc);
         }
-        ReleaseDC(hwnd, win_dc);
-        ValidateRect(hwnd, null_mut());
+        EndPaint(hwnd, &ps);
     }
 }
 
-fn cleanup_fonts(title: HFONT, big: HFONT, body: HFONT, bold: HFONT, small: HFONT) {
-    unsafe {
-        for font in [title, big, body, bold, small] {
-            if !font.is_null() {
-                DeleteObject(font);
-            }
+fn paint_content(hdc: HDC, client: &RECT, dpi: i32) {
+    let s = |v: i32| scale(v, dpi);
+    let pal = current_palette();
+    let (font_title, font_big, font_body, font_bold, font_small) = ensure_fonts(dpi);
+
+    fill_rect(hdc, client, pal.bg);
+    let layout = layout(client, dpi);
+    let devices = state::devices();
+    let selected = selected_device(&devices);
+    let range_days = selected_range();
+
+    text(hdc, font_title, pal.text, s(20), s(10), "Battery Hub");
+    text(hdc, font_body, pal.muted, s(20), s(42), "电量历史与趋势");
+    let status = "60 秒采样 · 30 天保留";
+    let status_width = text_width(hdc, font_small, status);
+    text(
+        hdc,
+        font_small,
+        pal.muted,
+        client.right - status_width - s(20),
+        s(16),
+        status,
+    );
+
+    text(hdc, font_bold, pal.muted, s(20), s(68), "设备");
+    if devices.is_empty() {
+        text(hdc, font_body, pal.muted, s(20), s(98), "未发现设备");
+    } else {
+        for (index, device) in devices.iter().take(layout.max_rows).enumerate() {
+            let top = layout.sidebar.top + index as i32 * layout.row_height;
+            let row = RECT {
+                left: layout.sidebar.left,
+                top,
+                right: layout.sidebar.right,
+                bottom: top + layout.row_height - s(8),
+            };
+            let is_selected = selected.as_deref() == Some(device.id.as_str());
+            round_rect(
+                hdc,
+                &row,
+                if is_selected { pal.selected } else { pal.card },
+                s(10),
+            );
+            fill_rect(
+                hdc,
+                &RECT {
+                    left: row.left + s(8),
+                    top: row.top + s(12),
+                    right: row.left + s(12),
+                    bottom: row.bottom - s(12),
+                },
+                if device.connected {
+                    pal.source_color(device.source)
+                } else {
+                    pal.grid
+                },
+            );
+            let name_width = row.right - row.left - s(78);
+            let name = fit_text(hdc, font_bold, &device.name, name_width);
+            text(
+                hdc,
+                font_bold,
+                if device.connected { pal.text } else { pal.muted },
+                row.left + s(22),
+                row.top + s(7),
+                &name,
+            );
+            let percent = if device.has_reading {
+                format!("{}%", device.capacity)
+            } else {
+                "--".to_string()
+            };
+            let percent_width = text_width(hdc, font_bold, &percent);
+            text(
+                hdc,
+                font_bold,
+                if device.connected && device.has_reading {
+                    pal.source_color(device.source)
+                } else {
+                    pal.muted
+                },
+                row.right - percent_width - s(12),
+                row.top + s(7),
+                &percent,
+            );
+            let detail = if !device.has_reading {
+                format!("{} · 待读取", device.source.label())
+            } else if !device.connected {
+                format!("{} · 离线", device.source.label())
+            } else {
+                device.source.label().to_string()
+            };
+            text(
+                hdc,
+                font_small,
+                pal.muted,
+                row.left + s(22),
+                row.top + s(27),
+                &detail,
+            );
         }
     }
+
+    round_rect(hdc, &layout.chart, pal.card, s(14));
+
+    if let Some(selected_id) = selected {
+        let Some(device) = devices.iter().find(|device| device.id == selected_id) else {
+            return;
+        };
+        let heading = fit_text(
+            hdc,
+            font_title,
+            &device.name,
+            (layout.tab7.left - (layout.chart.left + s(24)) - s(12)).max(s(100)),
+        );
+        text(
+            hdc,
+            font_title,
+            pal.text,
+            layout.chart.left + s(24),
+            layout.chart.top + s(18),
+            &heading,
+        );
+        let accent = if device.connected && device.has_reading {
+            pal.source_color(device.source)
+        } else {
+            pal.muted
+        };
+        let percent = if device.has_reading {
+            format!("{}%", device.capacity)
+        } else {
+            "--".to_string()
+        };
+        let percent_width = text_width(hdc, font_big, &percent);
+        text(
+            hdc,
+            font_big,
+            accent,
+            layout.chart.left + s(24),
+            layout.chart.top + s(50),
+            &percent,
+        );
+        let detail = if !device.has_reading {
+            format!("{} · 待读取", device.source.label())
+        } else if !device.connected {
+            format!("{} · 离线", device.source.label())
+        } else {
+            device.source.label().to_string()
+        };
+        text(
+            hdc,
+            font_small,
+            accent,
+            layout.chart.left + s(24) + percent_width + s(14),
+            layout.chart.top + s(72),
+            &detail,
+        );
+
+        draw_range_tab(
+            hdc,
+            &layout.tab7,
+            "近 7 天",
+            range_days == 7,
+            font_small,
+            pal,
+            dpi,
+        );
+        draw_range_tab(
+            hdc,
+            &layout.tab30,
+            "近 30 天",
+            range_days == 30,
+            font_small,
+            pal,
+            dpi,
+        );
+
+        let samples = state::samples(&selected_id);
+        let now = now_secs();
+        let (span, offset) = resolve_view(range_days, &samples, now);
+        let end = now.saturating_sub(offset);
+        let start = end.saturating_sub(span);
+        let hover = lock_ui().hover;
+        draw_chart(
+            hdc,
+            &layout,
+            device.source,
+            &samples,
+            (start, end),
+            hover,
+            font_small,
+            font_body,
+            pal,
+        );
+    } else {
+        text(
+            hdc,
+            font_title,
+            pal.text,
+            layout.chart.left + s(24),
+            layout.chart.top + s(18),
+            "电量历史",
+        );
+        text(
+            hdc,
+            font_body,
+            pal.muted,
+            layout.chart.left + s(24),
+            layout.chart.top + s(62),
+            "接入设备后会自动记录，每 60 秒一个点",
+        );
+    }
 }
 
-fn draw_range_tab(hdc: HDC, rect: &RECT, label: &str, active: bool, font: HFONT) {
+fn draw_range_tab(
+    hdc: HDC,
+    rect: &RECT,
+    label: &str,
+    active: bool,
+    font: HFONT,
+    pal: &Palette,
+    dpi: i32,
+) {
     round_rect(
         hdc,
         rect,
-        if active {
-            COLOR_ACCENT
-        } else {
-            rgb(243, 244, 246)
-        },
-        8,
+        if active { pal.accent } else { pal.tab_inactive },
+        scale(8, dpi),
     );
     let width = text_width(hdc, font, label);
     let x = rect.left + ((rect.right - rect.left - width) / 2);
-    let y = rect.top + ((rect.bottom - rect.top - 15) / 2);
+    let y = rect.top + ((rect.bottom - rect.top - scale(14, dpi)) / 2);
     text(
         hdc,
         font,
-        if active { COLOR_CARD } else { COLOR_MUTED },
+        if active { pal.accent_text } else { pal.muted },
         x,
         y,
         label,
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_chart(
     hdc: HDC,
     layout: &Layout,
@@ -1098,28 +1242,30 @@ fn draw_chart(
     hover: Option<POINT>,
     font_small: HFONT,
     font_body: HFONT,
+    pal: &Palette,
 ) {
+    let s = |v: i32| scale(v, layout.dpi);
     let plot = layout.plot;
     let start = view.0.max(1);
     let end = view.1.max(start + 1);
     let now = now_secs();
 
-    fill_rect(hdc, &plot, rgb(251, 252, 253));
+    fill_rect(hdc, &plot, pal.plot_bg);
     for step in 0..=4 {
         let y = plot.top + (plot.bottom - plot.top) * step / 4;
-        line(hdc, plot.left, y, plot.right, y, COLOR_GRID, 1);
+        line(hdc, plot.left, y, plot.right, y, pal.grid);
         let label = format!("{}", 100 - step * 25);
         let width = text_width(hdc, font_small, &label);
         text(
             hdc,
             font_small,
-            COLOR_MUTED,
-            plot.left - width - 10,
-            y - 7,
+            pal.muted,
+            plot.left - width - s(10),
+            y - s(7),
             &label,
         );
     }
-    line(hdc, plot.left, plot.bottom, plot.right, plot.bottom, COLOR_GRID, 1);
+    line(hdc, plot.left, plot.bottom, plot.right, plot.bottom, pal.grid);
 
     let duration = end.saturating_sub(start).max(1) as f64;
     let width_px = (plot.right - plot.left).max(1) as f64;
@@ -1132,16 +1278,14 @@ fn draw_chart(
         plot.bottom - ((capacity.min(100) as f64 / 100.0) * height_px) as i32
     };
 
-    // 两端显示真实时间，替代原来的“7 天前 / 现在”。区间不足一天时只显示时分，
-    // 把横轴空间留给刻度。
     let with_date = end.saturating_sub(start) >= SECONDS_PER_DAY || !same_local_day(start, end);
     let left_label = format_datetime(start, with_date);
     text(
         hdc,
         font_small,
-        COLOR_MUTED,
+        pal.muted,
         plot.left,
-        plot.bottom + 9,
+        plot.bottom + s(9),
         &left_label,
     );
     let right_label = if end.saturating_add(60) >= now {
@@ -1153,16 +1297,15 @@ fn draw_chart(
     text(
         hdc,
         font_small,
-        COLOR_MUTED,
+        pal.muted,
         plot.right - right_width,
-        plot.bottom + 9,
+        plot.bottom + s(9),
         &right_label,
     );
 
-    // 中间刻度按本地时间对齐，缩放后仍然可读。
-    let max_ticks = (((plot.right - plot.left) / 70).max(2)) as usize;
-    let mut occupied = plot.left + text_width(hdc, font_small, &left_label) + 14;
-    let right_edge = plot.right - right_width - 14;
+    let max_ticks = (((plot.right - plot.left) / s(70).max(1)).max(2)) as usize;
+    let mut occupied = plot.left + text_width(hdc, font_small, &left_label) + s(14);
+    let right_edge = plot.right - right_width - s(14);
     for (at, label) in build_ticks(start, end, max_ticks) {
         let x = x_of(at);
         let width = text_width(hdc, font_small, &label);
@@ -1170,26 +1313,24 @@ fn draw_chart(
         if label_left < occupied || label_left + width > right_edge {
             continue;
         }
-        line(hdc, x, plot.bottom, x, plot.bottom + 4, COLOR_AXIS, 1);
+        line(hdc, x, plot.bottom, x, plot.bottom + s(4), pal.axis);
         text(
             hdc,
             font_small,
-            COLOR_MUTED,
+            pal.muted,
             label_left,
-            plot.bottom + 9,
+            plot.bottom + s(9),
             &label,
         );
-        occupied = label_left + width + 14;
+        occupied = label_left + width + s(14);
     }
 
-    let visible: Vec<Sample> = samples
-        .iter()
-        .copied()
-        .filter(|sample| sample.at >= start && sample.at <= end.saturating_add(60))
-        .collect();
+    let end_limit = end.saturating_add(60);
+    let visible_start = samples.partition_point(|sample| sample.at < start);
+    let visible_end = samples.partition_point(|sample| sample.at <= end_limit);
+    let visible = &samples[visible_start..visible_end];
 
-    // 统计文字占用的右边界，画提示时用来避让。
-    let mut stats_right = layout.chart.left + 24;
+    let mut stats_right = layout.chart.left + s(24);
     if visible.is_empty() {
         let message = if samples.is_empty() {
             "还没有历史数据，保持程序运行即可开始记录"
@@ -1200,46 +1341,47 @@ fn draw_chart(
         text(
             hdc,
             font_body,
-            COLOR_MUTED,
+            pal.muted,
             plot.left + (plot.right - plot.left - width) / 2,
-            plot.top + (plot.bottom - plot.top) / 2 - 8,
+            plot.top + (plot.bottom - plot.top) / 2 - s(8),
             message,
         );
     } else {
-        let color = source_color(source);
-        let mut segments: Vec<Vec<POINT>> = Vec::new();
-        let mut current: Vec<POINT> = Vec::new();
+        let color = pal.source_color(source);
+        let line_width = s(2).max(2);
+        let dot_r = s(3).max(3);
+        let mut segment: Vec<POINT> = Vec::with_capacity(visible.len().min(256));
         let mut previous_at: Option<u64> = None;
-        for sample in &visible {
+        let flush = |segment: &mut Vec<POINT>| {
+            if segment.len() == 1 {
+                dot(hdc, segment[0].x, segment[0].y, dot_r, color);
+            } else if segment.len() >= 2 {
+                polyline(hdc, segment, color, line_width);
+            }
+            segment.clear();
+        };
+
+        let mut minimum = u8::MAX;
+        let mut maximum = 0u8;
+        let mut sum = 0u32;
+        for sample in visible {
+            minimum = minimum.min(sample.capacity);
+            maximum = maximum.max(sample.capacity);
+            sum += u32::from(sample.capacity);
             if let Some(previous) = previous_at {
-                if sample.at.saturating_sub(previous) > 1800 && !current.is_empty() {
-                    segments.push(std::mem::take(&mut current));
+                if sample.at.saturating_sub(previous) > 1800 && !segment.is_empty() {
+                    flush(&mut segment);
                 }
             }
-            current.push(POINT {
+            segment.push(POINT {
                 x: x_of(sample.at),
                 y: y_of(sample.capacity),
             });
             previous_at = Some(sample.at);
         }
-        if !current.is_empty() {
-            segments.push(current);
-        }
-        for segment in &segments {
-            if segment.len() == 1 {
-                dot(hdc, segment[0].x, segment[0].y, color);
-            } else {
-                polyline(hdc, segment, color);
-            }
-        }
+        flush(&mut segment);
 
-        let minimum = visible.iter().map(|sample| sample.capacity).min().unwrap_or(0);
-        let maximum = visible.iter().map(|sample| sample.capacity).max().unwrap_or(0);
-        let average = visible
-            .iter()
-            .map(|sample| u32::from(sample.capacity))
-            .sum::<u32>()
-            / visible.len().max(1) as u32;
+        let average = sum / visible.len().max(1) as u32;
         let stats = format!(
             "最低 {}%    平均 {}%    最高 {}%    {} 个采样",
             minimum,
@@ -1250,53 +1392,53 @@ fn draw_chart(
         text(
             hdc,
             font_small,
-            COLOR_MUTED,
-            layout.chart.left + 24,
-            layout.chart.bottom - 32,
+            pal.muted,
+            layout.chart.left + s(24),
+            layout.chart.bottom - s(32),
             &stats,
         );
-        stats_right = layout.chart.left + 24 + text_width(hdc, font_small, &stats);
+        stats_right = layout.chart.left + s(24) + text_width(hdc, font_small, &stats);
 
         if let Some(point) = hover {
             if point_in(&plot, point.x, point.y) {
                 let mut nearest: Option<(i32, Sample)> = None;
-                for sample in &visible {
+                for sample in visible {
                     let distance = (x_of(sample.at) - point.x).abs();
                     if nearest.as_ref().map_or(true, |(best, _)| distance < *best) {
                         nearest = Some((distance, *sample));
                     }
                 }
                 if let Some((distance, sample)) = nearest {
-                    if distance <= 60 {
+                    if distance <= s(60) {
                         let x = x_of(sample.at);
                         let y = y_of(sample.capacity);
-                        line(hdc, x, plot.top, x, plot.bottom, COLOR_AXIS, 1);
-                        dot(hdc, x, y, color);
+                        line(hdc, x, plot.top, x, plot.bottom, pal.axis);
+                        dot(hdc, x, y, dot_r, color);
                         let label =
                             format!("{}  {}%", format_datetime(sample.at, true), sample.capacity);
-                        let box_width = text_width(hdc, font_small, &label) + 18;
-                        let box_height = 24;
-                        let mut box_left = x + 12;
+                        let box_width = text_width(hdc, font_small, &label) + s(18);
+                        let box_height = s(24);
+                        let mut box_left = x + s(12);
                         if box_left + box_width > plot.right {
-                            box_left = x - box_width - 12;
+                            box_left = x - box_width - s(12);
                         }
                         if box_left < plot.left {
-                            box_left = plot.left + 4;
+                            box_left = plot.left + s(4);
                         }
-                        let box_top = plot.top + 10;
+                        let box_top = plot.top + s(10);
                         let box_rect = RECT {
                             left: box_left,
                             top: box_top,
                             right: box_left + box_width,
                             bottom: box_top + box_height,
                         };
-                        round_rect(hdc, &box_rect, COLOR_TEXT, 8);
+                        round_rect(hdc, &box_rect, pal.tooltip_bg, s(8));
                         text(
                             hdc,
                             font_small,
-                            COLOR_CARD,
-                            box_left + 9,
-                            box_top + 5,
+                            pal.tooltip_text,
+                            box_left + s(9),
+                            box_top + s(5),
                             &label,
                         );
                     }
@@ -1305,17 +1447,16 @@ fn draw_chart(
         }
     }
 
-    // 空间够才画操作提示，避免和左侧统计文字打架。
     for hint in ["滚轮缩放 · 拖动平移 · 双击复位", "滚轮缩放 · 双击复位"] {
         let hint_width = text_width(hdc, font_small, hint);
-        let left = layout.chart.right - 24 - hint_width;
-        if left > stats_right + 16 {
+        let left = layout.chart.right - s(24) - hint_width;
+        if left > stats_right + s(16) {
             text(
                 hdc,
                 font_small,
-                COLOR_MUTED,
+                pal.muted,
                 left,
-                layout.chart.bottom - 32,
+                layout.chart.bottom - s(32),
                 hint,
             );
             break;
@@ -1328,16 +1469,12 @@ fn point_in(rect: &RECT, x: i32, y: i32) -> bool {
 }
 
 fn plot_layout(hwnd: HWND) -> (Layout, bool) {
-    let mut client = RECT {
-        left: 0,
-        top: 0,
-        right: 0,
-        bottom: 0,
-    };
+    let mut client = RECT::default();
     unsafe {
         GetClientRect(hwnd, &mut client);
     }
-    (layout(&client), client.right > 0)
+    let dpi = win::window_dpi(hwnd);
+    (layout(&client, dpi), client.right > 0)
 }
 
 fn zoom(hwnd: HWND, x: i32, y: i32, delta: i32) {
@@ -1446,7 +1583,6 @@ fn on_mouse_move(hwnd: HWND, x: i32, y: i32) {
         let mut ui = lock_ui();
         let next = if inside { Some(POINT { x, y }) } else { None };
         let same = match (ui.hover, next) {
-            // 同一格（4px）内的抖动不会改变准线落在哪个采样点，没必要重绘。
             (Some(a), Some(b)) => a.x / 4 == b.x / 4 && a.y / 4 == b.y / 4,
             (None, None) => true,
             _ => false,
@@ -1462,7 +1598,7 @@ fn on_mouse_move(hwnd: HWND, x: i32, y: i32) {
     }
     if track_leave {
         let mut event = TRACKMOUSEEVENT {
-            cb_size: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+            cb_size: size_of::<TRACKMOUSEEVENT>() as u32,
             dw_flags: TME_LEAVE,
             hwnd_track: hwnd,
             dw_hover_time: 0,
@@ -1519,7 +1655,7 @@ fn click(hwnd: HWND, x: i32, y: i32) {
         && y < layout.sidebar.bottom
     {
         let index = ((y - layout.sidebar.top) / layout.row_height) as usize;
-        if index < 6 {
+        if index < layout.max_rows {
             if let Some(device) = devices.get(index) {
                 let mut ui = lock_ui();
                 ui.selected = Some(device.id.clone());
@@ -1549,30 +1685,46 @@ unsafe extern "system" fn panel_proc(
             InvalidateRect(hwnd, null_mut(), 0);
             0
         }
+        WM_SETTINGCHANGE => {
+            if win::is_theme_change(lparam) {
+                refresh_theme();
+            }
+            0
+        }
+        WM_DPICHANGED => {
+            if lparam != 0 {
+                let suggested = &*(lparam as *const RECT);
+                SetWindowPos(
+                    hwnd,
+                    null_mut(),
+                    suggested.left,
+                    suggested.top,
+                    suggested.right - suggested.left,
+                    suggested.bottom - suggested.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            InvalidateRect(hwnd, null_mut(), 0);
+            0
+        }
         WM_GETMINMAXINFO => {
             if lparam != 0 {
+                let dpi = win::window_dpi(hwnd);
                 let info = &mut *(lparam as *mut MINMAXINFO);
-                info.min_track_size.x = PANEL_MIN_WIDTH;
-                info.min_track_size.y = PANEL_MIN_HEIGHT;
+                info.min_track_size.x = scale(PANEL_MIN_WIDTH, dpi);
+                info.min_track_size.y = scale(PANEL_MIN_HEIGHT, dpi);
             }
             0
         }
         WM_LBUTTONDOWN => {
-            // GET_X_LPARAM / GET_Y_LPARAM 语义：按有符号 16 位扩展，
-            // 多显示器负坐标时才不会取错位置。
             let x = (lparam as u16) as i16 as i32;
             let y = ((lparam >> 16) as u16) as i16 as i32;
             click(hwnd, x, y);
             0
         }
         WM_LBUTTONUP => {
-            {
-                let mut ui = lock_ui();
-                ui.dragging = false;
-            }
-            unsafe {
-                ReleaseCapture();
-            }
+            lock_ui().dragging = false;
+            ReleaseCapture();
             0
         }
         WM_LBUTTONDBLCLK => {
@@ -1581,13 +1733,10 @@ unsafe extern "system" fn panel_proc(
             let (layout, _) = plot_layout(hwnd);
             if point_in(&layout.plot, x, y) {
                 let mut ui = lock_ui();
-                // 复位回到默认的“贴合数据”视图；要看整个区间用滚轮缩小即可。
                 ui.view = ViewMode::Auto;
                 ui.dragging = false;
                 drop(ui);
-                unsafe {
-                    InvalidateRect(hwnd, null_mut(), 0);
-                }
+                InvalidateRect(hwnd, null_mut(), 0);
             }
             0
         }
@@ -1602,9 +1751,7 @@ unsafe extern "system" fn panel_proc(
             let y = ((lparam >> 16) as u16) as i16 as i32;
             let delta = ((wparam >> 16) as u16) as i16 as i32;
             let mut point = POINT { x, y };
-            unsafe {
-                ScreenToClient(hwnd, &mut point);
-            }
+            ScreenToClient(hwnd, &mut point);
             zoom(hwnd, point.x, point.y, delta);
             0
         }
@@ -1625,14 +1772,17 @@ unsafe extern "system" fn panel_proc(
             ShowWindow(hwnd, SW_HIDE);
             0
         }
-        WM_DESTROY => 0,
+        WM_DESTROY => {
+            clear_fonts();
+            0
+        }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{clamp_view, tick_step, MIN_VIEW_SPAN, SECONDS_PER_DAY};
+    use super::{clamp_view, scale, tick_step, MIN_VIEW_SPAN, SECONDS_PER_DAY};
 
     #[test]
     fn clamps_view_into_range() {
@@ -1649,5 +1799,12 @@ mod tests {
         assert_eq!(tick_step(SECONDS_PER_DAY * 30, 7), 4 * SECONDS_PER_DAY);
         assert_eq!(tick_step(4 * 3600, 6), 3600);
         assert_eq!(tick_step(600, 6), 120);
+    }
+
+    #[test]
+    fn scales_dpi_cleanly() {
+        assert_eq!(scale(100, 96), 100);
+        assert_eq!(scale(100, 144), 150);
+        assert_eq!(scale(100, 192), 200);
     }
 }

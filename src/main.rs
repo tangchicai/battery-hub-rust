@@ -5,8 +5,10 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::mem::{size_of, zeroed};
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::OnceLock;
 
+use battery_hub_rust::win::{self, wide, GUID};
 use battery_hub_rust::{device, panel, state};
 
 type HWND = *mut c_void;
@@ -14,6 +16,8 @@ type HINSTANCE = *mut c_void;
 type HMENU = *mut c_void;
 type HICON = *mut c_void;
 type HCURSOR = *mut c_void;
+type HBITMAP = *mut c_void;
+type HDC = *mut c_void;
 type WPARAM = usize;
 type LPARAM = isize;
 type LRESULT = isize;
@@ -58,14 +62,6 @@ struct WNDCLASSW {
 }
 
 #[repr(C)]
-struct GUID {
-    data1: u32,
-    data2: u16,
-    data3: u16,
-    data4: [u8; 8],
-}
-
-#[repr(C)]
 struct NOTIFYICONDATAW {
     cb_size: u32,
     hwnd: HWND,
@@ -82,6 +78,30 @@ struct NOTIFYICONDATAW {
     dw_info_flags: u32,
     guid_item: GUID,
     h_balloon_icon: HICON,
+}
+
+#[repr(C)]
+struct BITMAPINFOHEADER {
+    bi_size: u32,
+    bi_width: i32,
+    bi_height: i32,
+    bi_planes: u16,
+    bi_bit_count: u16,
+    bi_compression: u32,
+    bi_size_image: u32,
+    bi_x_pels_per_meter: i32,
+    bi_y_pels_per_meter: i32,
+    bi_clr_used: u32,
+    bi_clr_important: u32,
+}
+
+#[repr(C)]
+struct ICONINFO {
+    f_icon: i32,
+    x_hotspot: u32,
+    y_hotspot: u32,
+    hbm_mask: HBITMAP,
+    hbm_color: HBITMAP,
 }
 
 #[link(name = "user32")]
@@ -130,8 +150,30 @@ extern "system" {
     fn GetCursorPos(point: *mut POINT) -> i32;
     fn PostMessageW(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> i32;
     fn LoadIconW(instance: HINSTANCE, icon_name: *const u16) -> HICON;
+    fn CreateIconIndirect(info: *const ICONINFO) -> HICON;
+    fn DestroyIcon(icon: HICON) -> i32;
     fn GetModuleHandleW(module_name: *const u16) -> HINSTANCE;
     fn RegisterWindowMessageW(name: *const u16) -> u32;
+}
+
+#[link(name = "gdi32")]
+extern "system" {
+    fn CreateDIBSection(
+        hdc: HDC,
+        pbmi: *const BITMAPINFOHEADER,
+        usage: u32,
+        bits: *mut *mut c_void,
+        section: *mut c_void,
+        offset: u32,
+    ) -> HBITMAP;
+    fn CreateBitmap(
+        width: i32,
+        height: i32,
+        planes: u32,
+        bpp: u32,
+        bits: *const c_void,
+    ) -> HBITMAP;
+    fn DeleteObject(object: *mut c_void) -> i32;
 }
 
 #[link(name = "shell32")]
@@ -145,16 +187,19 @@ extern "system" {
     fn GetLastError() -> u32;
 }
 
+const WM_NULL: u32 = 0x0000;
 const WM_DESTROY: u32 = 0x0002;
 const WM_CLOSE: u32 = 0x0010;
+const WM_SETTINGCHANGE: u32 = 0x001A;
+const WM_CONTEXTMENU: u32 = 0x007B;
 const WM_COMMAND: u32 = 0x0111;
 const WM_TIMER: u32 = 0x0113;
-const WM_NULL: u32 = 0x0000;
-const WM_CONTEXTMENU: u32 = 0x007b;
 const WM_LBUTTONUP: u32 = 0x0202;
 const WM_RBUTTONUP: u32 = 0x0205;
+const NIN_SELECT: u32 = 0x0400;
 const WM_APP: u32 = 0x8000;
 const TRAY_CALLBACK: u32 = WM_APP + 1;
+const WM_SCAN_DONE: u32 = WM_APP + 2;
 const IDI_APPLICATION: usize = 32512;
 
 const NIM_ADD: u32 = 0;
@@ -181,25 +226,27 @@ const ID_DEVICE_BASE: usize = 1001;
 const TIMER_REFRESH: usize = 1;
 const REFRESH_MS: u32 = 60_000;
 const ERROR_ALREADY_EXISTS: u32 = 183;
-const WM_SCAN_DONE: u32 = WM_APP + 2;
 
 static SCANNING: AtomicBool = AtomicBool::new(false);
-// Explorer 重启时广播的 "TaskbarCreated" 消息 ID，0 表示尚未注册。
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
-
-fn wide(value: &str) -> Vec<u16> {
-    value.encode_utf16().chain(std::iter::once(0)).collect()
-}
+static TRAY_ICON: AtomicIsize = AtomicIsize::new(0);
 
 fn copy_wide(value: &str, target: &mut [u16]) {
-    let units: Vec<u16> = value.encode_utf16().collect();
-    let length = units.len().min(target.len().saturating_sub(1));
-    target[..length].copy_from_slice(&units[..length]);
-    target[length] = 0;
+    let mut len = 0usize;
+    let max = target.len().saturating_sub(1);
+    for unit in value.encode_utf16() {
+        if len >= max {
+            break;
+        }
+        target[len] = unit;
+        len += 1;
+    }
+    target[len] = 0;
 }
 
 fn debug_log(message: &str) {
-    if std::env::var_os("BATTERY_HUB_RUST_DEBUG").is_none() {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    if !*ENABLED.get_or_init(|| std::env::var_os("BATTERY_HUB_RUST_DEBUG").is_some()) {
         return;
     }
     let path = std::env::temp_dir().join("battery-hub-rust.log");
@@ -218,12 +265,123 @@ fn empty_icon_data(hwnd: HWND) -> NOTIFYICONDATAW {
     }
 }
 
+/// 根据任务栏深浅色和在线最低电量动态绘制 16x16 电池托盘图标（零资源膨胀）。
+fn build_tray_icon(dark_taskbar: bool, level: Option<u8>) -> HICON {
+    const SIZE: i32 = 16;
+    let header = BITMAPINFOHEADER {
+        bi_size: size_of::<BITMAPINFOHEADER>() as u32,
+        bi_width: SIZE,
+        bi_height: -SIZE, // top-down BGRA
+        bi_planes: 1,
+        bi_bit_count: 32,
+        bi_compression: 0, // BI_RGB
+        bi_size_image: 0,
+        bi_x_pels_per_meter: 0,
+        bi_y_pels_per_meter: 0,
+        bi_clr_used: 0,
+        bi_clr_important: 0,
+    };
+    let mut bits: *mut c_void = null_mut();
+    let color_bmp = unsafe { CreateDIBSection(null_mut(), &header, 0, &mut bits, null_mut(), 0) };
+    if color_bmp.is_null() || bits.is_null() {
+        return unsafe { LoadIconW(null_mut(), IDI_APPLICATION as *const u16) };
+    }
+
+    let pixels = unsafe { std::slice::from_raw_parts_mut(bits as *mut u32, (SIZE * SIZE) as usize) };
+    pixels.fill(0);
+
+    // BGRA 32-bit (0xAA_RR_GG_BB in little-endian u32)
+    let stroke: u32 = if dark_taskbar { 0xFF_F2_F4_F8 } else { 0xFF_20_24_29 };
+    let fill: u32 = match level {
+        Some(pct) if pct <= 15 => 0xFF_E5_48_4D,
+        Some(pct) if pct <= 30 => 0xFF_F2_99_4A,
+        Some(_) => if dark_taskbar { 0xFF_4A_D2_84 } else { 0xFF_27_AE_60 },
+        None => stroke,
+    };
+
+    let mut set = |x: i32, y: i32, argb: u32| {
+        if (0..SIZE).contains(&x) && (0..SIZE).contains(&y) {
+            pixels[(y * SIZE + x) as usize] = argb;
+        }
+    };
+
+    // 电池外框: x = 1..=12, y = 4..=11
+    for x in 1..=12 {
+        set(x, 4, stroke);
+        set(x, 11, stroke);
+    }
+    for y in 4..=11 {
+        set(1, y, stroke);
+        set(12, y, stroke);
+    }
+    // 电池正极凸起: x = 13..=14, y = 6..=9
+    for y in 6..=9 {
+        set(13, y, stroke);
+        set(14, y, stroke);
+    }
+    // 内部电量填充条: x = 3..=10 (8px 宽), y = 6..=9
+    if let Some(pct) = level {
+        let cols = ((u32::from(pct.min(100)) * 8 + 50) / 100).clamp(1, 8) as i32;
+        for x in 3..(3 + cols) {
+            for y in 6..=9 {
+                set(x, y, fill);
+            }
+        }
+    }
+
+    let mask_bits = [0u8; 32];
+    let mask_bmp = unsafe { CreateBitmap(SIZE, SIZE, 1, 1, mask_bits.as_ptr().cast()) };
+    let info = ICONINFO {
+        f_icon: 1,
+        x_hotspot: 0,
+        y_hotspot: 0,
+        hbm_mask: mask_bmp,
+        hbm_color: color_bmp,
+    };
+    let icon = unsafe { CreateIconIndirect(&info) };
+    unsafe {
+        DeleteObject(color_bmp);
+        if !mask_bmp.is_null() {
+            DeleteObject(mask_bmp);
+        }
+    }
+    if icon.is_null() {
+        unsafe { LoadIconW(null_mut(), IDI_APPLICATION as *const u16) }
+    } else {
+        icon
+    }
+}
+
+fn lowest_online_battery() -> Option<u8> {
+    state::devices()
+        .into_iter()
+        .filter(|d| d.connected && d.has_reading)
+        .map(|d| d.capacity)
+        .min()
+}
+
+fn replace_tray_icon() -> HICON {
+    let icon = build_tray_icon(win::is_system_dark(), lowest_online_battery());
+    let old = TRAY_ICON.swap(icon as isize, Ordering::SeqCst) as HICON;
+    if !old.is_null() {
+        unsafe { DestroyIcon(old) };
+    }
+    icon
+}
+
+fn destroy_tray_icon() {
+    let old = TRAY_ICON.swap(0, Ordering::SeqCst) as HICON;
+    if !old.is_null() {
+        unsafe { DestroyIcon(old) };
+    }
+}
+
 fn tooltip_text() -> String {
     let mut lines = vec!["Battery Hub Rust".to_string()];
     let devices = state::devices();
     if devices.is_empty() {
         if SCANNING.load(Ordering::SeqCst) {
-            lines.push("正在扫描蓝牙 / ATK / Xbox…".to_string());
+            lines.push("正在扫描蓝牙 / ATK / 罗技 / Xbox / QMK…".to_string());
         } else {
             lines.push("未发现电量设备".to_string());
         }
@@ -249,7 +407,8 @@ fn tooltip_text() -> String {
 
 fn update_tray(hwnd: HWND) {
     let mut data = empty_icon_data(hwnd);
-    data.uflags = NIF_TIP;
+    data.uflags = NIF_TIP | NIF_ICON;
+    data.hicon = replace_tray_icon();
     copy_wide(&tooltip_text(), &mut data.sz_tip);
     unsafe {
         Shell_NotifyIconW(NIM_MODIFY, &mut data);
@@ -277,7 +436,7 @@ fn add_tray(hwnd: HWND) -> i32 {
     let mut data = empty_icon_data(hwnd);
     data.uflags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
     data.ucallback_message = TRAY_CALLBACK;
-    data.hicon = unsafe { LoadIconW(null_mut(), IDI_APPLICATION as *const u16) };
+    data.hicon = replace_tray_icon();
     copy_wide(&tooltip_text(), &mut data.sz_tip);
     unsafe {
         let added = Shell_NotifyIconW(NIM_ADD, &mut data);
@@ -292,6 +451,7 @@ fn remove_tray(hwnd: HWND) {
     unsafe {
         Shell_NotifyIconW(NIM_DELETE, &mut data);
     }
+    destroy_tray_icon();
 }
 
 fn show_menu(hwnd: HWND) {
@@ -307,9 +467,6 @@ fn show_menu(hwnd: HWND) {
         AppendMenuW(menu, MF_STRING, ID_REFRESH, refresh_text.as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, null_mut());
 
-        // 锁只覆盖菜单文本的生成；TrackPopupMenu 会运行自己的消息循环，
-        // 不能在它返回前一直持有设备锁，否则扫描完成的 WM_SCAN_DONE
-        // 会在同一线程里再次加锁，直接死锁。
         {
             let devices = state::devices();
             if devices.is_empty() {
@@ -389,6 +546,14 @@ unsafe extern "system" fn window_proc(
             panel::invalidate();
             0
         }
+        WM_SETTINGCHANGE => {
+            if win::is_theme_change(lparam) {
+                win::flush_menu_themes();
+                update_tray(hwnd);
+                panel::refresh_theme();
+            }
+            0
+        }
         WM_COMMAND => {
             match wparam & 0xffff {
                 ID_REFRESH => refresh(hwnd),
@@ -401,7 +566,7 @@ unsafe extern "system" fn window_proc(
         }
         TRAY_CALLBACK => {
             let event = (lparam as u32) & 0xffff;
-            if event == WM_LBUTTONUP {
+            if event == WM_LBUTTONUP || event == NIN_SELECT {
                 panel::show();
             } else if event == WM_RBUTTONUP || event == WM_CONTEXTMENU {
                 show_menu(hwnd);
@@ -415,6 +580,7 @@ unsafe extern "system" fn window_proc(
         WM_DESTROY => {
             KillTimer(hwnd, TIMER_REFRESH);
             remove_tray(hwnd);
+            panel::destroy();
             PostQuitMessage(0);
             0
         }
@@ -432,6 +598,9 @@ unsafe extern "system" fn window_proc(
 }
 
 fn main() {
+    win::enable_dpi_awareness();
+    win::init_dark_mode_menus();
+
     unsafe {
         let mutex_name = wide("Local\\BatteryHubRustTray");
         let _mutex = CreateMutexW(null_mut(), 0, mutex_name.as_ptr());
@@ -461,6 +630,7 @@ fn main() {
             return;
         }
 
+        // 注意：不能用 HWND_MESSAGE 作为父窗口，否则收不到 TaskbarCreated 和 WM_SETTINGCHANGE 广播。
         let hwnd = CreateWindowExW(
             0,
             class_name.as_ptr(),
@@ -470,7 +640,7 @@ fn main() {
             0,
             0,
             0,
-            (-3isize) as HWND,
+            null_mut(),
             null_mut(),
             instance,
             null_mut(),

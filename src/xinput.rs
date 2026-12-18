@@ -1,10 +1,10 @@
 // Xbox 控制器电量：走 Windows 自带的 XInput，支持 Xbox 无线适配器（2.4G 接收器）。
-use std::ffi::c_void;
 use std::sync::OnceLock;
 
 use crate::device::{Device, Source};
 use crate::hid;
 use crate::wgi;
+use crate::win::{load_dll, load_proc};
 
 type XInputGetState = unsafe extern "system" fn(u32, *mut XInputState) -> u32;
 type XInputGetBatteryInformation =
@@ -31,35 +31,21 @@ struct Api {
     dll: &'static str,
 }
 
-#[link(name = "kernel32")]
-extern "system" {
-    fn LoadLibraryW(name: *const u16) -> *mut c_void;
-    fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
-}
-
-fn wide(value: &str) -> Vec<u16> {
-    value.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
 fn api() -> Option<Api> {
     static API: OnceLock<Option<Api>> = OnceLock::new();
     *API.get_or_init(|| unsafe {
         for dll in ["xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll"] {
-            let module = LoadLibraryW(wide(dll).as_ptr());
+            let module = load_dll(dll);
             if module.is_null() {
                 continue;
             }
-            let battery = GetProcAddress(module, b"XInputGetBatteryInformation\0".as_ptr());
+            let battery = load_proc(module, b"XInputGetBatteryInformation\0");
             if battery.is_null() {
                 continue;
             }
-            let state = GetProcAddress(module, b"XInputGetState\0".as_ptr());
+            let state = load_proc(module, b"XInputGetState\0");
             return Some(Api {
-                get_state: if state.is_null() {
-                    None
-                } else {
-                    Some(std::mem::transmute(state))
-                },
+                get_state: (!state.is_null()).then(|| std::mem::transmute(state)),
                 get_battery: std::mem::transmute(battery),
                 dll,
             });
@@ -131,12 +117,7 @@ pub fn scan() -> Vec<Device> {
         slots.push((slot, None));
     }
 
-    // XInput 在部分 Xbox One / Series 无线、蓝牙或接收器连接上会返回
-    // BATTERY_TYPE_DISCONNECTED；先试 Windows.Gaming.Input 的 BatteryReport，
-    // 再退回 HID 原生报告的最后一字节。注意：两条回退路径拿到的都是
-    // "系统里第一个能读到的手柄"，无法对应到具体槽位——只有恰好一个手柄
-    // 待读取时才使用回退值；多个手柄同时待读取时全部显示"待读取"，
-    // 避免把 A 手柄的电量记到 B 手柄的历史曲线上。
+    // 只有恰好一个手柄待读取时才使用 WGI / HID 回退值，避免多手柄电量串号。
     let needs_fallback = slots.iter().filter(|(_, level)| level.is_none()).count();
     let fallback_level = if needs_fallback == 1 {
         wgi::battery().or_else(hid::xbox_hid_battery)
@@ -144,19 +125,20 @@ pub fn scan() -> Vec<Device> {
         None
     };
 
-    let mut devices = Vec::new();
-    for (slot, reading) in slots {
-        let level = reading.or(fallback_level);
-        devices.push(Device {
-            id: format!("xinput:{slot}"),
-            name: format!("Xbox 控制器 {}", slot + 1),
-            capacity: level.unwrap_or(0),
-            connected: true,
-            has_reading: level.is_some(),
-            source: Source::Xbox,
-        });
-    }
-    devices
+    slots
+        .into_iter()
+        .map(|(slot, reading)| {
+            let level = reading.or(fallback_level);
+            Device {
+                id: format!("xinput:{slot}"),
+                name: format!("Xbox 控制器 {}", slot + 1),
+                capacity: level.unwrap_or(0),
+                connected: true,
+                has_reading: level.is_some(),
+                source: Source::Xbox,
+            }
+        })
+        .collect()
 }
 
 /// 诊断用：不只看电量，还把 XInput 槽位的连接状态和错误码打出来。
@@ -187,17 +169,15 @@ pub fn diagnose() -> Vec<String> {
         let battery_code = unsafe { (api.get_battery)(slot, 0, &mut info) };
         if state_code == Some(0) || battery_code == 0 {
             any_connected = true;
-        }
-        if state_code == Some(0) || battery_code == 0 {
             lines.push(format!(
-                "slot{} state={}({}) battery={}({}) type={} level={}",
+                "slot{} state={}({}) battery={}(0x{:X}) type={} level={}",
                 slot,
                 state_code.map(error_label).unwrap_or("missing"),
                 state_code
                     .map(|code| format!("0x{code:X}"))
                     .unwrap_or_else(|| "-".to_string()),
                 error_label(battery_code),
-                format!("0x{battery_code:X}"),
+                battery_code,
                 battery_type_label(info.battery_type),
                 battery_level_label(info.battery_level)
             ));

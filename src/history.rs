@@ -1,7 +1,7 @@
 // 电量历史：追加式 TSV，30 天滚动保留。
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -35,12 +35,18 @@ fn history_path() -> PathBuf {
 fn prune(map: &mut HistoryMap, now: u64) {
     let cutoff = now.saturating_sub(RETAIN_SECONDS);
     map.retain(|_, samples| {
-        samples.retain(|sample| sample.at >= cutoff && sample.capacity <= 100);
+        if samples.windows(2).all(|w| w[0].at <= w[1].at) {
+            let first = samples.partition_point(|s| s.at < cutoff);
+            if first > 0 {
+                samples.drain(..first);
+            }
+            samples.retain(|sample| sample.capacity <= 100);
+        } else {
+            samples.retain(|sample| sample.at >= cutoff && sample.capacity <= 100);
+            samples.sort_by_key(|sample| sample.at);
+        }
         !samples.is_empty()
     });
-    for samples in map.values_mut() {
-        samples.sort_by_key(|sample| sample.at);
-    }
 }
 
 fn save_all(map: &HistoryMap) {
@@ -52,23 +58,25 @@ fn save_all(map: &HistoryMap) {
         return;
     }
     let temp = path.with_extension("tmp");
-    let Ok(mut file) = File::create(&temp) else {
+    let Ok(file) = File::create(&temp) else {
         return;
     };
+    let mut writer = BufWriter::new(file);
     for (id, samples) in map {
         for sample in samples {
-            let _ = writeln!(file, "{}\t{}\t{}", sample.at, id, sample.capacity);
+            let _ = writeln!(writer, "{}\t{}\t{}", sample.at, id, sample.capacity);
         }
     }
-    let _ = file.flush();
-    let _ = fs::rename(temp, path);
+    if writer.flush().is_ok() {
+        drop(writer);
+        let _ = fs::rename(temp, path);
+    }
 }
 
-pub fn load() -> HistoryMap {
-    let path = history_path();
+fn load_raw(path: &PathBuf) -> (HistoryMap, bool) {
     let mut map: HistoryMap = HashMap::new();
-    let Ok(file) = File::open(&path) else {
-        return map;
+    let Ok(file) = File::open(path) else {
+        return (map, false);
     };
     for line in BufReader::new(file).lines().flatten() {
         let mut parts = line.split('\t');
@@ -88,7 +96,13 @@ pub fn load() -> HistoryMap {
     let before: usize = map.values().map(Vec::len).sum();
     prune(&mut map, now_secs());
     let after: usize = map.values().map(Vec::len).sum();
-    if before != after {
+    (map, before != after)
+}
+
+pub fn load() -> HistoryMap {
+    let path = history_path();
+    let (map, changed) = load_raw(&path);
+    if changed {
         save_all(&map);
     }
     map
@@ -109,17 +123,18 @@ pub fn append(devices: &[Device]) {
         .map(|metadata| metadata.len() > MAX_FILE_BYTES)
         .unwrap_or(false)
     {
-        let map = load();
+        let (map, _) = load_raw(&path);
         save_all(&map);
     }
-    let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) else {
+    let Ok(file) = OpenOptions::new().create(true).append(true).open(&path) else {
         return;
     };
+    let mut writer = BufWriter::new(file);
     let now = now_secs();
     for device in devices {
-        let _ = writeln!(file, "{}\t{}\t{}", now, device.id, device.capacity);
+        let _ = writeln!(writer, "{}\t{}\t{}", now, device.id, device.capacity);
     }
-    let _ = file.flush();
+    let _ = writer.flush();
 }
 
 pub fn merge(map: &mut HistoryMap, devices: &[Device]) {

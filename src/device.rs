@@ -4,6 +4,8 @@ use crate::{bluetooth, hid, xinput};
 pub enum Source {
     Bluetooth,
     Atk,
+    Logitech,
+    Qmk,
     Xbox,
 }
 
@@ -12,6 +14,8 @@ impl Source {
         match self {
             Source::Bluetooth => "蓝牙",
             Source::Atk => "ATK",
+            Source::Logitech => "罗技",
+            Source::Qmk => "QMK/VIA",
             Source::Xbox => "Xbox",
         }
     }

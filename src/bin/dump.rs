@@ -28,6 +28,16 @@ fn main() {
         println!("no battery devices");
     }
 
+    println!("--- logitech hid++ ---");
+    for line in hid::logitech_diagnose() {
+        println!("{line}");
+    }
+
+    println!("--- qmk/via raw hid ---");
+    for line in hid::qmk_diagnose() {
+        println!("{line}");
+    }
+
     println!("--- xinput ---");
     for line in xinput::diagnose() {
         println!("{line}");

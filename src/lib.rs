@@ -5,4 +5,5 @@ pub mod history;
 pub mod panel;
 pub mod state;
 pub mod wgi;
+pub mod win;
 pub mod xinput;
