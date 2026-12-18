@@ -4,14 +4,17 @@
 
 - Windows 蓝牙设备电量
 - ATK 鼠标电量（BitMouse / Holtek / Compx / NearLink / Hechi / Waizowl）
+- 罗技设备电量（HID++ 2.0：Lightspeed / Bolt / Unifying 接收器及直连 USB）
+- QMK / VIA 键盘电量（蓝牙 BAS 原生读取 + `0xFF60:0x0061` Raw HID `0xA4` 协议）
 - Xbox 控制器电量（含 Xbox 无线适配器 / 2.4G 接收器）
+- 自适应 Windows 亮/暗黑模式（面板配色、DWM 深色标题栏、原生托盘深色菜单、自适应托盘图标）与 Per-Monitor V2 HiDPI
 - 7 天 / 30 天电量历史曲线
 
 ## 体积与依赖
 
-- `battery-hub-rust.exe`：约 **343 KiB**（单文件，无安装器）
+- `battery-hub-rust.exe`：约 **399 KiB**（单文件，无安装器）
 - 不依赖 Electron、Node.js、.NET 运行时
-- 只用 Windows 自带的 `cfgmgr32.dll`、`hid.dll`、`xinput1_4.dll`、`user32.dll`、`gdi32.dll`
+- 只用 Windows 自带的 `cfgmgr32.dll`、`hid.dll`、`xinput1_4.dll`、`user32.dll`、`gdi32.dll`、`advapi32.dll`（及按需动态加载的 `dwmapi.dll` / `uxtheme.dll`）
 - 界面全部是原生 Win32 + GDI，没有引入 egui / Slint / Tauri / 图表库
 - 无第三方 crate，`cargo build --release` 即可复现
 
@@ -48,6 +51,20 @@ ATK 设备通过 Windows HID 直接读取，不需要 ATK 官方软件常驻。�
 - NearLink / Hechi / Waizowl：按型号表匹配
 
 接收器上的鼠标休眠、或协议暂时没有回应时，设备会保留为“待读取”，不会从列表里消失；连续两轮扫描都读不到才移除。
+
+### 罗技（Logitech）设备
+
+通过 Windows HID 直接走 **HID++ 2.0**（`VID 0x046D`、`Usage Page 0xFF00`），不需要安装 G HUB / Options+：
+
+- 支持直连设备（`0xFF`）以及 Lightspeed / Bolt / Unifying 接收器槽位 `1..=6`
+- 自动依次查询 `0x1004`（Unified Battery）、`0x1000`（Battery Level Status）、`0x1001`（Battery Voltage，兼容锂电与单节 AA 电压曲线），并通过 `0x0005` 读取真实设备名
+- 蓝牙连接的罗技设备自动跳过 HID++ 路径，统一由 Windows 蓝牙通道读取，避免重复显示
+
+### QMK / VIA 键盘
+
+- **蓝牙模式**：若键盘蓝牙固件实现了标准 BLE Battery Service (BAS)，Windows 已通过蓝牙属性暴露，本程序会自动识别。
+- **有线 / 2.4G 模式**：标准原厂 VIA 协议（`quantum/via.h`）本身没有定义电池指令，收到未知命令只会回复 `0xFF (id_unhandled)`，因此上位机无法从未经修改的原厂 VIA 固件中强行读取电量。
+- **社区补丁支持**：对于刷了社区电量补丁（如 Keychron Max/Pro/HE `KC_GET_BATTERY` `0xA4` 补丁）或在固件 `raw_hid_receive` 中响应 `0xA4` 的 QMK/VIA 键盘，本程序会自动在 `0xFF60:0x0061` 接口上被动接收 2.4G 推送帧或主动查询 `0xA4` 并显示电量；未实现该指令的原厂键盘会被安全忽略，不会污染设备列表。可用 `battery-dump.exe` 的 `--- qmk/via raw hid ---` 段查看本机键盘的 VIA 协议版本和 `0xA4` 响应情况。
 
 ### Xbox 控制器
 
@@ -102,8 +119,13 @@ XXXX:XXXX  page=XXXX  usage=XXXX  ATK 鼠标  \\?\HID#VID_XXXX...
 
 ## 更新
 
-### 未发布
+### 0.4.0
 
+- 新增自适应 Windows 暗黑模式（Dark Mode）：自动读取系统亮/暗色主题并实时响应 `WM_SETTINGCHANGE`，同步适配面板配色、DWM 原生深色标题栏、Win32 原生深色托盘右键菜单与任务栏自适应动态电池图标。
+- 新增 Per-Monitor V2 HiDPI 缩放支持（响应 `WM_DPICHANGED`），高分屏界面清晰锐利；侧边栏设备列表行数随窗口高度动态扩展。
+- 新增罗技（Logitech）HID++ 2.0 支持（`VID 0x046D` / `0xFF00`，兼容 Lightspeed / Bolt / Unifying 接收器槽位 `1..=6` 与直连 USB，依次读取 `0x1004` / `0x1000` / `0x1001` 及 `0x0005` 设备名）。
+- 新增 QMK / VIA Raw HID（`0xFF60:0x0061`）社区 `0xA4 (KC_GET_BATTERY)` 主动探测与 2.4G 推送帧被动监听；原厂未实现电量指令的键盘安全忽略不误报，并在 `battery-dump.exe` 中新增罗技 HID++ 与 QMK/VIA 诊断段。
+- 性能优化与缺陷修复：修复隐藏托盘窗口误用 `HWND_MESSAGE` 导致收不到 `TaskbarCreated` / `WM_SETTINGCHANGE` 广播的问题；修复面板早退分支 GDI 句柄泄漏，改用 `BeginPaint`/`EndPaint`、按 DPI 缓存字体与 `DC_BRUSH`/`DC_PEN` 零分配绘制；历史写入改用 `BufWriter` 并消除压缩重复写盘；合并单次 HID 枚举并延迟读取设备字符串；清理 `MISSES` 过期条目。
 - 面板曲线支持横轴缩放：滚轮以光标位置为中心缩放、拖动平移、双击复位；横轴刻度改为本地时间，悬停显示采样时刻和电量。
 - 面板改为双缓冲重绘：鼠标悬停、拖动、缩放时整窗不再闪烁，同时省掉大量无意义的重复重绘。
 - 默认视图在数据只覆盖很短一段时自动贴合数据，不再把几小时的数据压在 7 天横轴的最右侧。
