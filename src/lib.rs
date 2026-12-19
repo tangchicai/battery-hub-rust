@@ -4,6 +4,7 @@ pub mod hid;
 pub mod history;
 pub mod panel;
 pub mod state;
+pub mod taskbar;
 pub mod wgi;
 pub mod win;
 pub mod xinput;

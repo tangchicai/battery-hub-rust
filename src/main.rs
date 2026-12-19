@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::OnceLock;
 
 use battery_hub_rust::win::{self, wide, GUID};
-use battery_hub_rust::{device, panel, state};
+use battery_hub_rust::{device, panel, state, taskbar};
 
 type HWND = *mut c_void;
 type HINSTANCE = *mut c_void;
@@ -200,6 +200,7 @@ const NIN_SELECT: u32 = 0x0400;
 const WM_APP: u32 = 0x8000;
 const TRAY_CALLBACK: u32 = WM_APP + 1;
 const WM_SCAN_DONE: u32 = WM_APP + 2;
+const WM_SHOW_MENU: u32 = WM_APP + 3;
 const IDI_APPLICATION: usize = 32512;
 
 const NIM_ADD: u32 = 0;
@@ -213,6 +214,7 @@ const NIF_SHOWTIP: u32 = 0x80;
 const NOTIFYICON_VERSION_4: u32 = 4;
 
 const MF_STRING: u32 = 0x0;
+const MF_CHECKED: u32 = 0x8;
 const MF_SEPARATOR: u32 = 0x800;
 const MF_DISABLED: u32 = 0x2;
 const MF_GRAYED: u32 = 0x1;
@@ -222,9 +224,12 @@ const TPM_RETURNCMD: u32 = 0x100;
 
 const ID_REFRESH: usize = 1;
 const ID_QUIT: usize = 2;
+const ID_TOGGLE_TASKBAR: usize = 3;
 const ID_DEVICE_BASE: usize = 1001;
 const TIMER_REFRESH: usize = 1;
+const TIMER_TASKBAR_SYNC: usize = 2;
 const REFRESH_MS: u32 = 60_000;
+const TASKBAR_SYNC_MS: u32 = 2_000;
 const ERROR_ALREADY_EXISTS: u32 = 183;
 
 static SCANNING: AtomicBool = AtomicBool::new(false);
@@ -461,10 +466,13 @@ fn show_menu(hwnd: HWND) {
     }
 
     let refresh_text = wide("刷新");
+    let taskbar_text = wide("显示任务栏电量");
     let quit_text = wide("退出");
+    let taskbar_flags = MF_STRING | if taskbar::is_enabled() { MF_CHECKED } else { 0 };
     let command;
     unsafe {
         AppendMenuW(menu, MF_STRING, ID_REFRESH, refresh_text.as_ptr());
+        AppendMenuW(menu, taskbar_flags, ID_TOGGLE_TASKBAR, taskbar_text.as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, null_mut());
 
         {
@@ -523,6 +531,7 @@ fn show_menu(hwnd: HWND) {
 
     match command as usize {
         ID_REFRESH => refresh(hwnd),
+        ID_TOGGLE_TASKBAR => taskbar::set_enabled(!taskbar::is_enabled()),
         ID_QUIT => {
             unsafe { DestroyWindow(hwnd) };
         }
@@ -538,12 +547,21 @@ unsafe extern "system" fn window_proc(
 ) -> LRESULT {
     match msg {
         WM_TIMER => {
-            refresh(hwnd);
+            if wparam == TIMER_REFRESH {
+                refresh(hwnd);
+            } else if wparam == TIMER_TASKBAR_SYNC {
+                taskbar::refresh(false);
+            }
             0
         }
         WM_SCAN_DONE => {
             update_tray(hwnd);
             panel::invalidate();
+            taskbar::refresh(true);
+            0
+        }
+        WM_SHOW_MENU => {
+            show_menu(hwnd);
             0
         }
         WM_SETTINGCHANGE => {
@@ -551,12 +569,14 @@ unsafe extern "system" fn window_proc(
                 win::flush_menu_themes();
                 update_tray(hwnd);
                 panel::refresh_theme();
+                taskbar::refresh(true);
             }
             0
         }
         WM_COMMAND => {
             match wparam & 0xffff {
                 ID_REFRESH => refresh(hwnd),
+                ID_TOGGLE_TASKBAR => taskbar::set_enabled(!taskbar::is_enabled()),
                 ID_QUIT => {
                     DestroyWindow(hwnd);
                 }
@@ -579,6 +599,8 @@ unsafe extern "system" fn window_proc(
         }
         WM_DESTROY => {
             KillTimer(hwnd, TIMER_REFRESH);
+            KillTimer(hwnd, TIMER_TASKBAR_SYNC);
+            taskbar::destroy();
             remove_tray(hwnd);
             panel::destroy();
             PostQuitMessage(0);
@@ -587,8 +609,9 @@ unsafe extern "system" fn window_proc(
         _ => {
             let taskbar_created = TASKBAR_CREATED.load(Ordering::SeqCst);
             if taskbar_created != 0 && msg == taskbar_created {
-                // Explorer 崩溃/重启后托盘图标会消失，重新添加。
+                // Explorer 崩溃/重启后托盘图标和任务栏电量条会消失，重新挂载。
                 add_tray(hwnd);
+                taskbar::reattach();
                 0
             } else {
                 DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -649,6 +672,7 @@ fn main() {
             return;
         }
         panel::create(instance);
+        taskbar::init(instance, hwnd, WM_SHOW_MENU);
         refresh(hwnd);
         let added = add_tray(hwnd);
         debug_log(&format!("tray_add={added}"));
@@ -657,6 +681,7 @@ fn main() {
             Ordering::SeqCst,
         );
         SetTimer(hwnd, TIMER_REFRESH, REFRESH_MS, None);
+        SetTimer(hwnd, TIMER_TASKBAR_SYNC, TASKBAR_SYNC_MS, None);
 
         let mut message: MSG = zeroed();
         while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
