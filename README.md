@@ -7,12 +7,13 @@
 - 罗技设备电量（HID++ 2.0：Lightspeed / Bolt / Unifying 接收器及直连 USB）
 - QMK / VIA 键盘电量（蓝牙 BAS 原生读取 + `0xFF60:0x0061` Raw HID `0xA4` 协议）
 - Xbox 控制器电量（含 Xbox 无线适配器 / 2.4G 接收器）
+- 原生任务栏电量条（嵌入 Windows 任务栏直接显示 1~4 台设备电量，透明融入深/浅色任务栏，自动避让 Argus 等任务栏组件，右键菜单可随时开关）
 - 自适应 Windows 亮/暗黑模式（面板配色、DWM 深色标题栏、原生托盘深色菜单、自适应托盘图标）与 Per-Monitor V2 HiDPI
 - 7 天 / 30 天电量历史曲线
 
 ## 体积与依赖
 
-- `battery-hub-rust.exe`：约 **399 KiB**（单文件，无安装器）
+- `battery-hub-rust.exe`：约 **415 KiB**（单文件，无安装器）
 - 不依赖 Electron、Node.js、.NET 运行时
 - 只用 Windows 自带的 `cfgmgr32.dll`、`hid.dll`、`xinput1_4.dll`、`user32.dll`、`gdi32.dll`、`advapi32.dll`（及按需动态加载的 `dwmapi.dll` / `uxtheme.dll`）
 - 界面全部是原生 Win32 + GDI，没有引入 egui / Slint / Tauri / 图表库
@@ -118,6 +119,11 @@ XXXX:XXXX  page=XXXX  usage=XXXX  ATK 鼠标  \\?\HID#VID_XXXX...
 **隐私提醒**：`hid-dump.exe` / `battery-dump.exe` 的输出包含完整设备路径（可能含设备序列号），蓝牙设备 ID（`BTHENUM\DEV_...`）内含蓝牙 MAC 地址。公开粘贴到 issue / 论坛前，请先把路径中的序列号和 `DEV_` 后面的地址打码，保留 VID/PID/usage 即可满足排查需要。
 
 ## 更新
+
+### 0.4.1
+
+- 新增原生任务栏电量条（类似 Argus / TrafficMonitor）：挂载为 `Shell_TrayWnd` 的 32 位预乘 Alpha 透明子窗口，直接把 1~4 台在线设备的名称与电量以紧凑的 1×2 / 2×2 排版显示在任务栏上，自动避让 `TrayNotifyWnd` 及旁边的第三方任务栏监控条（如 Argus）。
+- 任务栏电量条自动跟随系统深/浅色任务栏配色与 HiDPI，低电量（≤25% / ≤15%）自动橙/红高亮；左键点击打开电量历史面板，右键菜单新增「显示任务栏电量」开关（持久化至 `%LOCALAPPDATA%\BatteryHubRust\taskbar.cfg`），Explorer 重启后自动重挂。
 
 ### 0.4.0
 
