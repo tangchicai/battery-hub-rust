@@ -270,9 +270,9 @@ fn empty_icon_data(hwnd: HWND) -> NOTIFYICONDATAW {
     }
 }
 
-/// 根据任务栏深浅色和在线最低电量动态绘制 16x16 电池托盘图标（零资源膨胀）。
+/// 根据任务栏深浅色、在线最低电量与当前节假日动态绘制 32x32 电池托盘图标（零资源膨胀）。
 fn build_tray_icon(dark_taskbar: bool, level: Option<u8>) -> HICON {
-    const SIZE: i32 = 16;
+    const SIZE: i32 = 32;
     let header = BITMAPINFOHEADER {
         bi_size: size_of::<BITMAPINFOHEADER>() as u32,
         bi_width: SIZE,
@@ -307,82 +307,169 @@ fn build_tray_icon(dark_taskbar: bool, level: Option<u8>) -> HICON {
         None => stroke,
     };
 
-    let mut set = |x: i32, y: i32, argb: u32| {
+    let set = |buf: &mut [u32], x: i32, y: i32, argb: u32| {
         if (0..SIZE).contains(&x) && (0..SIZE).contains(&y) {
-            pixels[(y * SIZE + x) as usize] = argb;
+            buf[(y * SIZE + x) as usize] = argb;
+        }
+    };
+    let rect = |buf: &mut [u32], x0: i32, y0: i32, x1: i32, y1: i32, argb: u32| {
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                set(buf, x, y, argb);
+            }
         }
     };
 
-    // 电池外框: x = 1..=12, y = 4..=11
-    for x in 1..=12 {
-        set(x, 4, stroke);
-        set(x, 11, stroke);
-    }
-    for y in 4..=11 {
-        set(1, y, stroke);
-        set(12, y, stroke);
-    }
-    // 电池正极凸起: x = 13..=14, y = 6..=9
-    for y in 6..=9 {
-        set(13, y, stroke);
-        set(14, y, stroke);
-    }
-    // 内部电量填充条: x = 3..=10 (8px 宽), y = 6..=9
+    // 平日居中（y=8..=23）；节假日下移至 y=13..=28 给顶部像素装饰留出充足空间。
+    let y0 = if current_festival.is_some() { 13 } else { 8 };
+    let y1 = y0 + 15;
+
+    // 电池外框: x = 2..=25 (2px 描边)
+    rect(pixels, 2, y0, 25, y0 + 1, stroke);
+    rect(pixels, 2, y1 - 1, 25, y1, stroke);
+    rect(pixels, 2, y0, 3, y1, stroke);
+    rect(pixels, 24, y0, 25, y1, stroke);
+    // 电池正极凸起: x = 26..=29
+    rect(pixels, 26, y0 + 4, 29, y1 - 4, stroke);
+    // 内部电量填充条: x = 6..=21 (16px 宽)
     if let Some(pct) = level {
-        let cols = ((u32::from(pct.min(100)) * 8 + 50) / 100).clamp(1, 8) as i32;
-        for x in 3..(3 + cols) {
-            for y in 6..=9 {
-                set(x, y, fill);
-            }
-        }
+        let cols = ((u32::from(pct.min(100)) * 16 + 50) / 100).clamp(1, 16) as i32;
+        rect(pixels, 6, y0 + 4, 6 + cols - 1, y1 - 4, fill);
     }
 
-    // 节假日顶部微点缀（仅占电池框上方 y=1..=3 空白像素，不遮挡轮廓与电量条）
+    // 节假日 32x32 像素装饰（自适应深浅色任务栏对比度）
     match current_festival {
         Some(festival::Festival::Christmas) => {
-            for x in 1..=5 {
-                set(x, 3, 0xFF_F5_F5_F5);
+            let red = 0xFF_E5_39_35;
+            let red_dk = 0xFF_B7_1C_1C;
+            let white = if dark_taskbar { 0xFF_FF_FF_FF } else { 0xFF_F8_FA_FC };
+            let brim_sh = if dark_taskbar { 0xFF_CB_D5_E1 } else { 0xFF_94_A3_B8 };
+            let seam = if dark_taskbar { 0xFF_20_24_29 } else { 0xFF_47_55_69 };
+
+            // 帽檐与电池顶框之间的 1px 分隔线，避免深色模式下白帽檐糊成一片。
+            rect(pixels, 2, 14, 18, 14, seam);
+
+            // 向左倾斜的红帽身
+            rect(pixels, 7, 2, 11, 2, red);
+            rect(pixels, 5, 3, 13, 3, red);
+            rect(pixels, 4, 4, 14, 4, red);
+            rect(pixels, 4, 5, 15, 5, red);
+            rect(pixels, 6, 6, 16, 6, red);
+            rect(pixels, 5, 7, 16, 7, red);
+            rect(pixels, 4, 8, 17, 8, red);
+            rect(pixels, 3, 9, 17, 9, red);
+
+            // 右侧暗部阴影
+            set(pixels, 11, 2, red_dk);
+            set(pixels, 13, 3, red_dk);
+            set(pixels, 14, 4, red_dk);
+            set(pixels, 15, 5, red_dk);
+            set(pixels, 16, 6, red_dk);
+            set(pixels, 16, 7, red_dk);
+            set(pixels, 17, 8, red_dk);
+            set(pixels, 17, 9, red_dk);
+
+            // 左侧白绒球
+            rect(pixels, 2, 4, 4, 6, white);
+            rect(pixels, 1, 5, 5, 5, white);
+            set(pixels, 3, 3, white);
+            set(pixels, 3, 7, brim_sh);
+            set(pixels, 2, 7, brim_sh);
+            set(pixels, 4, 6, brim_sh);
+            if !dark_taskbar {
+                set(pixels, 1, 4, brim_sh);
+                set(pixels, 0, 5, brim_sh);
+                set(pixels, 1, 6, brim_sh);
             }
-            for x in 2..=4 {
-                set(x, 2, 0xFF_D6_3C_3C);
+
+            // 白色绒边帽檐
+            rect(pixels, 2, 10, 18, 11, white);
+            rect(pixels, 1, 11, 19, 12, white);
+            rect(pixels, 2, 13, 18, 13, brim_sh);
+            set(pixels, 1, 10, white);
+            set(pixels, 19, 10, white);
+            if !dark_taskbar {
+                rect(pixels, 2, 9, 18, 9, red_dk);
+                set(pixels, 0, 11, brim_sh);
+                set(pixels, 0, 12, brim_sh);
+                set(pixels, 20, 11, brim_sh);
+                set(pixels, 20, 12, brim_sh);
             }
-            set(2, 1, 0xFF_D6_3C_3C);
-            set(1, 1, 0xFF_F5_F5_F5);
         }
         Some(festival::Festival::SpringFestival) => {
-            set(3, 1, 0xFF_F5_C5_42);
-            for x in 2..=4 {
-                set(x, 2, 0xFF_D6_36_2F);
-                set(x, 3, 0xFF_D6_36_2F);
-            }
+            let red = 0xFF_E5_39_35;
+            let red_dk = 0xFF_B7_1C_1C;
+            let gold = if dark_taskbar { 0xFF_FF_D5_4F } else { 0xFF_D9_77_06 };
+            rect(pixels, 10, 0, 11, 1, gold);
+            rect(pixels, 8, 2, 13, 3, gold);
+            rect(pixels, 6, 4, 15, 5, red);
+            rect(pixels, 5, 6, 16, 9, red);
+            rect(pixels, 6, 10, 15, 11, red);
+            rect(pixels, 9, 5, 9, 10, gold);
+            rect(pixels, 12, 5, 12, 10, gold);
+            rect(pixels, 6, 5, 6, 10, red_dk);
+            rect(pixels, 15, 5, 15, 10, red_dk);
+            rect(pixels, 8, 12, 13, 12, gold);
+            rect(pixels, 10, 13, 11, 15, gold);
         }
         Some(festival::Festival::NewYear) => {
-            let gold = 0xFF_F2_C9_4C;
-            set(3, 1, gold);
-            set(2, 2, gold);
-            set(3, 2, 0xFF_FF_F6_CC);
-            set(4, 2, gold);
-            set(3, 3, gold);
+            let gold = if dark_taskbar { 0xFF_FF_D5_4F } else { 0xFF_D9_77_06 };
+            let hi = if dark_taskbar { 0xFF_FF_F8_D6 } else { 0xFF_F5_9E_0B };
+            let core = if dark_taskbar { 0xFF_FF_FF_FF } else { 0xFF_FD_E6_8A };
+            rect(pixels, 9, 1, 9, 11, gold);
+            rect(pixels, 4, 6, 14, 6, gold);
+            rect(pixels, 8, 4, 10, 8, gold);
+            rect(pixels, 7, 5, 11, 7, gold);
+            rect(pixels, 8, 5, 10, 7, hi);
+            set(pixels, 9, 6, core);
+            set(pixels, 18, 2, gold);
+            set(pixels, 18, 3, gold);
+            set(pixels, 18, 5, gold);
+            set(pixels, 18, 6, gold);
+            set(pixels, 16, 4, gold);
+            set(pixels, 17, 4, gold);
+            set(pixels, 19, 4, gold);
+            set(pixels, 20, 4, gold);
+            set(pixels, 18, 4, hi);
         }
         Some(festival::Festival::MidAutumn) => {
-            let moon = 0xFF_F5_D0_59;
-            set(2, 1, moon);
-            set(3, 1, moon);
-            set(2, 2, moon);
-            set(3, 2, moon);
+            let moon = if dark_taskbar { 0xFF_FF_DF_6B } else { 0xFF_D9_77_06 };
+            let hi = if dark_taskbar { 0xFF_FF_F4_B8 } else { 0xFF_F5_9E_0B };
+            for y in 0..=12 {
+                for x in 2..=16 {
+                    let dx1 = x as f32 - 9.0;
+                    let dy1 = y as f32 - 6.0;
+                    let dx2 = x as f32 - 12.2;
+                    let dy2 = y as f32 - 4.8;
+                    if dx1 * dx1 + dy1 * dy1 <= 30.0 && dx2 * dx2 + dy2 * dy2 >= 20.0 {
+                        set(pixels, x, y, if dx1 < -1.0 { hi } else { moon });
+                    }
+                }
+            }
         }
         Some(festival::Festival::Halloween) => {
-            let pumpkin = 0xFF_F2_8C_48;
-            set(3, 1, 0xFF_4A_D2_84);
-            for x in 2..=4 {
-                set(x, 2, pumpkin);
-                set(x, 3, pumpkin);
-            }
+            let org = 0xFF_FF_8C_2B;
+            let org_dk = 0xFF_D3_54_00;
+            let stem = 0xFF_4A_D2_84;
+            let eye = 0xFF_20_24_29;
+            rect(pixels, 10, 1, 11, 3, stem);
+            set(pixels, 12, 1, stem);
+            rect(pixels, 6, 4, 15, 4, org);
+            rect(pixels, 4, 5, 17, 11, org);
+            rect(pixels, 6, 12, 15, 12, org);
+            rect(pixels, 4, 6, 4, 10, org_dk);
+            rect(pixels, 17, 6, 17, 10, org_dk);
+            rect(pixels, 7, 6, 8, 7, eye);
+            rect(pixels, 13, 6, 14, 7, eye);
+            rect(pixels, 7, 10, 8, 10, eye);
+            rect(pixels, 9, 11, 12, 11, eye);
+            rect(pixels, 13, 10, 14, 10, eye);
         }
         None => {}
     }
 
-    let mask_bits = [0u8; 32];
+    // 32x32 1bpp AND mask = (32 / 8) * 32 = 128 bytes
+    let mask_bits = [0u8; 128];
     let mask_bmp = unsafe { CreateBitmap(SIZE, SIZE, 1, 1, mask_bits.as_ptr().cast()) };
     let info = ICONINFO {
         f_icon: 1,
