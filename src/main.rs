@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::OnceLock;
 
 use battery_hub_rust::win::{self, wide, GUID};
-use battery_hub_rust::{device, panel, state, taskbar};
+use battery_hub_rust::{device, festival, panel, state, taskbar};
 
 type HWND = *mut c_void;
 type HINSTANCE = *mut c_void;
@@ -296,11 +296,14 @@ fn build_tray_icon(dark_taskbar: bool, level: Option<u8>) -> HICON {
     pixels.fill(0);
 
     // BGRA 32-bit (0xAA_RR_GG_BB in little-endian u32)
+    let current_festival = festival::current();
     let stroke: u32 = if dark_taskbar { 0xFF_F2_F4_F8 } else { 0xFF_20_24_29 };
     let fill: u32 = match level {
         Some(pct) if pct <= 15 => 0xFF_E5_48_4D,
         Some(pct) if pct <= 30 => 0xFF_F2_99_4A,
-        Some(_) => if dark_taskbar { 0xFF_4A_D2_84 } else { 0xFF_27_AE_60 },
+        Some(_) => current_festival
+            .map(|f| f.tray_fill(dark_taskbar))
+            .unwrap_or(if dark_taskbar { 0xFF_4A_D2_84 } else { 0xFF_27_AE_60 }),
         None => stroke,
     };
 
@@ -332,6 +335,51 @@ fn build_tray_icon(dark_taskbar: bool, level: Option<u8>) -> HICON {
                 set(x, y, fill);
             }
         }
+    }
+
+    // 节假日顶部微点缀（仅占电池框上方 y=1..=3 空白像素，不遮挡轮廓与电量条）
+    match current_festival {
+        Some(festival::Festival::Christmas) => {
+            for x in 1..=5 {
+                set(x, 3, 0xFF_F5_F5_F5);
+            }
+            for x in 2..=4 {
+                set(x, 2, 0xFF_D6_3C_3C);
+            }
+            set(2, 1, 0xFF_D6_3C_3C);
+            set(1, 1, 0xFF_F5_F5_F5);
+        }
+        Some(festival::Festival::SpringFestival) => {
+            set(3, 1, 0xFF_F5_C5_42);
+            for x in 2..=4 {
+                set(x, 2, 0xFF_D6_36_2F);
+                set(x, 3, 0xFF_D6_36_2F);
+            }
+        }
+        Some(festival::Festival::NewYear) => {
+            let gold = 0xFF_F2_C9_4C;
+            set(3, 1, gold);
+            set(2, 2, gold);
+            set(3, 2, 0xFF_FF_F6_CC);
+            set(4, 2, gold);
+            set(3, 3, gold);
+        }
+        Some(festival::Festival::MidAutumn) => {
+            let moon = 0xFF_F5_D0_59;
+            set(2, 1, moon);
+            set(3, 1, moon);
+            set(2, 2, moon);
+            set(3, 2, moon);
+        }
+        Some(festival::Festival::Halloween) => {
+            let pumpkin = 0xFF_F2_8C_48;
+            set(3, 1, 0xFF_4A_D2_84);
+            for x in 2..=4 {
+                set(x, 2, pumpkin);
+                set(x, 3, pumpkin);
+            }
+        }
+        None => {}
     }
 
     let mask_bits = [0u8; 32];
@@ -382,7 +430,11 @@ fn destroy_tray_icon() {
 }
 
 fn tooltip_text() -> String {
-    let mut lines = vec!["Battery Hub Rust".to_string()];
+    let title = match festival::current() {
+        Some(f) => format!("Battery Hub Rust · {}", f.greeting()),
+        None => "Battery Hub Rust".to_string(),
+    };
+    let mut lines = vec![title];
     let devices = state::devices();
     if devices.is_empty() {
         if SCANNING.load(Ordering::SeqCst) {

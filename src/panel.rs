@@ -1002,7 +1002,11 @@ fn paint_content(hdc: HDC, client: &RECT, dpi: i32) {
     let range_days = selected_range();
 
     text(hdc, font_title, pal.text, s(20), s(10), "Battery Hub");
-    text(hdc, font_body, pal.muted, s(20), s(42), "电量历史与趋势");
+    let subtitle = match crate::festival::current() {
+        Some(f) => format!("{} · 电量历史与趋势", f.greeting()),
+        None => "电量历史与趋势".to_string(),
+    };
+    text(hdc, font_body, pal.muted, s(20), s(42), &subtitle);
     let status = "60 秒采样 · 30 天保留";
     let status_width = text_width(hdc, font_small, status);
     text(
@@ -1213,10 +1217,13 @@ fn draw_range_tab(
     pal: &Palette,
     dpi: i32,
 ) {
+    let active_color = crate::festival::current()
+        .map(|f| f.accent(DARK_MODE.load(Ordering::Relaxed)))
+        .unwrap_or(pal.accent);
     round_rect(
         hdc,
         rect,
-        if active { pal.accent } else { pal.tab_inactive },
+        if active { active_color } else { pal.tab_inactive },
         scale(8, dpi),
     );
     let width = text_width(hdc, font, label);

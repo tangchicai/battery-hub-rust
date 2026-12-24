@@ -1,5 +1,6 @@
 pub mod bluetooth;
 pub mod device;
+pub mod festival;
 pub mod hid;
 pub mod history;
 pub mod panel;
