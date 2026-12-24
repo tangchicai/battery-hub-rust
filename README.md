@@ -120,6 +120,12 @@ XXXX:XXXX  page=XXXX  usage=XXXX  ATK 鼠标  \\?\HID#VID_XXXX...
 
 ## 更新
 
+### 0.4.2
+
+- 新增轻量节假日微彩蛋（`src/festival.rs`，零动画、零定时器、零第三方依赖）：自动识别圣诞（12/24–25）、元旦/跨年（12/31–1/1）、春节（除夕–初三，内置 2026–2035 农历表）、中秋（八月十五）、万圣节（10/31）。
+- 节日期间仅在三处做克制点缀：托盘 16×16 图标顶部微装饰与正常电量配色（低电量红/橙警告不受影响）、托盘 tooltip 祝福后缀、主面板副标题与「近 7 天 / 近 30 天」高亮按钮强调色；任务栏电量条保持纯净。
+- 支持环境变量 `BATTERY_HUB_FESTIVAL=christmas|newyear|cny|midautumn|halloween|off` 预览或关闭。
+
 ### 0.4.1
 
 - 新增原生任务栏电量条（类似 Argus / TrafficMonitor）：挂载为 `Shell_TrayWnd` 的 32 位预乘 Alpha 透明子窗口，直接把 1~4 台在线设备的名称与电量以紧凑的 1×2 / 2×2 排版显示在任务栏上，自动避让 `TrayNotifyWnd` 及旁边的第三方任务栏监控条（如 Argus）。
